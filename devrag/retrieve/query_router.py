@@ -122,12 +122,12 @@ _SCOPES: dict[str, list[str]] = {
     "sessions": SESSION_COLLECTIONS,
 }
 
-# Label used when no intent pattern matches. Such queries search code only:
-# fanning out to all collections let docs, plans and PR descriptions take the
-# slots (unrouted MRR 0.437 → 0.616 on session-mined evals, 0.526 → 0.573 on
-# devrag.jsonl). Source-naming words still route to their source via the rules.
+# Label used when no intent pattern matches. Such queries search code only, since
+# docs, plans and PR descriptions otherwise take the slots — except history-worded
+# ones ("why is X pinned"), whose answer is usually a PR. See evals/README.md.
 UNROUTED = "unrouted"
 UNROUTED_COLLECTIONS = CODE_COLLECTIONS
+UNROUTED_HISTORY_COLLECTIONS = CODE_COLLECTIONS + PR_COLLECTIONS
 
 
 class QueryRouter:
@@ -164,4 +164,6 @@ class QueryRouter:
         for name, patterns, collections in _COMPILED_RULES:
             if any(p.search(q) for p in patterns):
                 return name, list(collections)
+        if self.wants_history(query):
+            return UNROUTED, list(UNROUTED_HISTORY_COLLECTIONS)
         return UNROUTED, list(UNROUTED_COLLECTIONS)

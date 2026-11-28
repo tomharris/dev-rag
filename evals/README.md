@@ -358,12 +358,28 @@ both of those still found the file at a lower rank. Code + PRs edges code on
 Adding `documents` is what hurts. Docs restate the code in prose and outrank it,
 which is the "docs crowd out code" failure seen in the session set.
 
-**Caveat:** both sets label code files, so neither can register a lost doc or
-PR answer. That risk is bounded: doc-worded queries still hit the `doc` rule,
-history-worded ones the `pr` rule, and the `code` intent ("how does…") was
-already code-only.
+**Caveat:** neither set labels doc or PR answers, so neither can register one
+being lost. The history set can, and did; see the correction below.
 
-**`devrag-join.jsonl` is not comparable right now.** It expects dev-rag PRs
-#33–#63, but the live index holds only #64–#78 (the cursor-based sync never
-backfilled them), so it scores MRR 0.156 under every fallback. Backfill with
-`devrag index prs tomharris/dev-rag --since 365d` before using it again.
+### Correction: history-worded queries need PRs — 2026-11-28
+
+The table above was measured while dev-rag PRs #33–#63 were missing from the
+index, so `devrag-join.jsonl` scored 0.156 under every fallback and hid a
+regression. After `devrag index prs tomharris/dev-rag --since 365d` (75 PRs),
+re-measured, MRR (R@5), whole set:
+
+| unrouted fallback | devrag.jsonl | devrag-join.jsonl | session set |
+|---|---|---|---|
+| all 11 | 0.528 (0.669) | 0.629 (0.891) | 0.496 (0.530) |
+| code | 0.518 (0.708) | **0.471 (0.641)** | 0.599 (0.659) |
+| code + PRs | 0.553 (0.694) | 0.632 (0.891) | 0.559 (0.583) |
+| **code, + PRs if `wants_history`** | 0.518 (0.708) | 0.632 (0.891) | 0.599 (0.659) |
+
+Code-only zeroed the four unrouted history queries ("why is python pinned…"):
+they match no `pr` rule. Only those four exercise the gate; no unrouted query in
+the other sets is history-worded.
+
+With the PRs present, code-only no longer beats all-11 on `devrag.jsonl` MRR
+(0.518 vs 0.528; R@5 still favors it). The case for code-only rests on the
+session set. Always adding PRs is better on `devrag.jsonl` and worse on the
+session set, where the queries are real.

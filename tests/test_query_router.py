@@ -36,6 +36,13 @@ def test_unrouted_query_searches_code_only():
     assert QueryRouter().route("tell me about authentication") == ["code_chunks"]
 
 
+def test_unrouted_history_query_searches_code_and_prs():
+    router = QueryRouter()
+    q = "why is python pinned below 3.14"
+    assert router.route(q) == ["code_chunks", "pr_diffs", "pr_discussions"]
+    assert router.classify(q) == "unrouted"
+
+
 def test_unrouted_query_with_explicit_scope_still_narrows_to_that_scope():
     assert QueryRouter().route("tell me about authentication", scope="docs") == ["documents"]
 
