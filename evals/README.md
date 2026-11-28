@@ -336,3 +336,34 @@ pattern and fan out to all 11 collections. Two failure shapes recur:
   or was absent.
 - **PR descriptions outrank the component.** A UI question returned three PR
   descriptions before any code.
+
+## Unrouted queries search code only — 2026-11-28
+
+A query matching no intent rule used to fan out to all 11 collections. It now
+searches `code_chunks` only. Fallback A/B, unrouted-query MRR:
+
+| fallback | devrag.jsonl (n=13) | session set (n=18) |
+|---|---|---|
+| all 11 (before) | 0.526 | 0.437 |
+| **code** | **0.573** | **0.616** |
+| code + docs | 0.442 | 0.491 |
+| code + PRs | 0.590 | 0.546 |
+| code + docs + PRs | 0.526 | 0.437 |
+
+Whole-set MRR: `devrag.jsonl` 0.506 → 0.522 (R@5 0.635 → 0.708), session set
+0.496 → 0.599 (R@5 0.530 → 0.659). Per query, 11 improved and 2 dropped, and
+both of those still found the file at a lower rank. Code + PRs edges code on
+`devrag.jsonl` but loses clearly on the larger real-query set.
+
+Adding `documents` is what hurts. Docs restate the code in prose and outrank it,
+which is the "docs crowd out code" failure seen in the session set.
+
+**Caveat:** both sets label code files, so neither can register a lost doc or
+PR answer. That risk is bounded: doc-worded queries still hit the `doc` rule,
+history-worded ones the `pr` rule, and the `code` intent ("how does…") was
+already code-only.
+
+**`devrag-join.jsonl` is not comparable right now.** It expects dev-rag PRs
+#33–#63, but the live index holds only #64–#78 (the cursor-based sync never
+backfilled them), so it scores MRR 0.156 under every fallback. Backfill with
+`devrag index prs tomharris/dev-rag --since 365d` before using it again.
