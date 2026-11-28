@@ -32,12 +32,12 @@ def test_usage_query():
     assert "pr_diffs" in collections
 
 
-def test_ambiguous_query():
-    router = QueryRouter()
-    collections = router.route("tell me about authentication")
-    assert "code_chunks" in collections
-    assert "pr_diffs" in collections
-    assert "pr_discussions" in collections
+def test_unrouted_query_searches_code_only():
+    assert QueryRouter().route("tell me about authentication") == ["code_chunks"]
+
+
+def test_unrouted_query_with_explicit_scope_still_narrows_to_that_scope():
+    assert QueryRouter().route("tell me about authentication", scope="docs") == ["documents"]
 
 
 def test_code_only_scope():
@@ -77,11 +77,6 @@ def test_docs_only_scope():
 def test_docs_only_scope_stays_narrow():
     """Explicit docs scope must not be widened to include code."""
     assert QueryRouter().route("describe the system architecture", scope="docs") == ["documents"]
-
-
-def test_ambiguous_query_includes_docs():
-    router = QueryRouter()
-    assert "documents" in router.route("tell me about authentication")
 
 
 def test_issue_query_bug():
