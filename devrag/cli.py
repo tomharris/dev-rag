@@ -106,6 +106,7 @@ def search(
     channel_id: str = typer.Option("", "--channel", help="Filter by Slack channel id"),
     file_path: str = typer.Option("", "--file-path", help="Exact file path match"),
     expand: bool | None = typer.Option(None, "--expand/--no-expand", help="Pull in PRs that touched a top code hit (and vice versa); default follows config"),
+    max_tokens: int = typer.Option(0, "--max-tokens", help="Approximate output size (0 = configured default)"),
 ):
     """Search code, PRs, issues, and docs."""
     # embed_query() rejects blank text (a zero vector would match arbitrarily),
@@ -157,7 +158,7 @@ def search(
     if config.retrieval.log_queries:
         log_search(meta, query, collections, router.classify(query, scope=scope),
                    timings, len(results))
-    typer.echo(format_search_results(results))
+    typer.echo(format_search_results(results, max_tokens or config.retrieval.max_result_tokens))
 
 
 @app.command()
@@ -178,6 +179,24 @@ def symbol(
         meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
         prefer_repo = infer_repo(Path.cwd(), meta.get_all_repos())
     typer.echo(format_symbols(name, find_symbol(store, name, repo=repo, prefer_repo=prefer_repo)))
+
+
+@app.command()
+def chunk(
+    chunk_id: str = typer.Argument(..., help="Chunk id, as shown in search results"),
+    start_line: int = typer.Option(0, "--start-line", help="File line to start from"),
+    max_tokens: int = typer.Option(4000, "--max-tokens", help="Approximate output size"),
+):
+    """Print one search result in full."""
+    from devrag.config import load_config
+    from devrag.retrieve.chunk_lookup import get_chunk
+    from devrag.stores.metadata_db import MetadataDB
+    from devrag.stores.qdrant_store import QdrantStore
+    from devrag.utils.formatters import format_chunk
+    store = QdrantStore.from_config(load_config(project_dir=Path.cwd()))
+    meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
+    typer.echo(format_chunk(chunk_id, get_chunk(store, meta, chunk_id),
+                            start_line=start_line, max_tokens=max_tokens))
 
 
 @index_app.command("repo")

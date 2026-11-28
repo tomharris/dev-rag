@@ -38,6 +38,7 @@ class VectorStoreConfig:
 class RetrievalConfig:
     top_k: int = 20
     final_k: int = 5
+    max_result_tokens: int = 0  # approximate reply size; 0 = unlimited
     rerank: bool = True
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     reranker_max_length: int = 512

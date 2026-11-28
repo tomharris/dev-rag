@@ -20,6 +20,7 @@ from devrag.ingest.session_indexer import SessionsIndexer
 from devrag.ingest.slack_indexer import SlackIndexer
 from devrag.ingest.slite_indexer import SliteIndexer
 from devrag.ingest.sparse_encoder import BM25SparseEncoder
+from devrag.retrieve.chunk_lookup import get_chunk as _get_chunk
 from devrag.retrieve.hybrid_search import HybridSearch, search_rank_dedupe
 from devrag.retrieve.metrics import log_search
 from devrag.retrieve.query_router import QueryRouter
@@ -29,7 +30,7 @@ from devrag.stores.qdrant_store import QdrantStore
 from devrag.stores.metadata_db import MetadataDB
 from devrag.utils.git import infer_repo
 from devrag.utils.http import resolve_verify
-from devrag.utils.formatters import format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
+from devrag.utils.formatters import format_chunk, format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
 from devrag.utils.github import GitHubClient
 from devrag.utils.jira_client import JiraClient
 from devrag.utils.slack_client import SlackClient
@@ -132,6 +133,7 @@ def search(
     channel_id: str = "",
     file_path: str = "",
     expand: bool | None = None,
+    max_tokens: int = 0,
 ) -> str:
     """Search code, PRs, issues, and docs using hybrid retrieval.
 
@@ -160,6 +162,9 @@ def search(
             Set True for "why did X change" / "what changed in Y" questions;
             leave off for "how does X work", where PR diffs crowd out the
             implementation.
+        max_tokens: Approximate size of the reply (0 = configured default).
+            Top results get their full text first; the rest show a snippet.
+            Use get_chunk with a result's id to read a truncated one.
 
     All filter params are AND-combined against vector-store metadata
     and honored by both the dense and sparse (BM25) legs of hybrid search.
@@ -205,7 +210,7 @@ def search(
     if config.retrieval.log_queries:
         log_search(_get_metadata_db(), query, collections, router.classify(query, scope=scope),
                    timings, len(results))
-    return format_search_results(results)
+    return format_search_results(results, max_tokens or config.retrieval.max_result_tokens)
 
 
 @mcp.tool
@@ -224,6 +229,22 @@ def find_symbol(symbol: str, repo: str = "") -> str:
     results = _find_symbol(_get_vector_store(), symbol, repo=repo,
                            prefer_repo="" if repo else _preferred_repo())
     return format_symbols(symbol, results)
+
+
+@mcp.tool
+def get_chunk(chunk_id: str, start_line: int = 0, max_tokens: int = 4000) -> str:
+    """Read one result in full, by the id shown in search and find_symbol output.
+
+    Code is read from the source file, including parts too long to be indexed.
+    If the file changed since indexing, the indexed text is returned instead.
+
+    Args:
+        chunk_id: The id shown in backticks after a result's heading.
+        start_line: File line to continue from when a reply was cut short.
+        max_tokens: Approximate size of the reply.
+    """
+    found = _get_chunk(_get_vector_store(), _get_metadata_db(), chunk_id)
+    return format_chunk(chunk_id, found, start_line=start_line, max_tokens=max_tokens)
 
 
 @mcp.tool
