@@ -9,4 +9,5 @@ build/
 
 # Eval run outputs (machine-specific absolute paths)
 evals/runs/
+evals/local/
 results.jsonl

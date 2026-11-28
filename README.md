@@ -312,6 +312,17 @@ By hop_type:
 Metrics: precision@k, recall@k, and MRR (Mean Reciprocal Rank). A bundled set
 for this repo lives in [`evals/`](evals/README.md).
 
+To build cases from real usage, mine your Claude Code session logs:
+
+```bash
+devrag eval mine-sessions --output evals/runs/session-candidates.json
+```
+
+Each candidate pairs a user prompt with the files Claude then edited. Raw
+prompts are usually context-dependent ("yes, do it"), so candidates include the
+surrounding assistant text. Rewrite each into a standalone query and prune the
+files before adding it to an eval set; see `evals/README.md`.
+
 ### Related-chunk expansion
 
 `--expand` follows the file-path edge one hop: a top code hit pulls in the PRs

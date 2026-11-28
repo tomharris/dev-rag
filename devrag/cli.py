@@ -913,6 +913,35 @@ def eval_run(
     typer.echo(f"\nResults saved to {output}")
 
 
+@eval_app.command("mine-sessions")
+def eval_mine_sessions(
+    output: str = typer.Option("evals/runs/session-candidates.json", help="Where to write candidate cases (JSON)"),
+    logs_dir: str = typer.Option("", "--logs-dir", help="Session log root (default: sessions.logs_dir from config)"),
+    max_files: int = typer.Option(6, "--max-files", help="Drop prompts that edited more files than this"),
+):
+    """Mine eval-case candidates from Claude Code session logs.
+
+    Pairs each user prompt with the files Claude then edited. Raw prompts are
+    usually context-dependent, so the output is input to a rewrite-and-review
+    pass (see evals/README.md), not a runnable eval set.
+    """
+    import json
+    from devrag.config import load_config
+    from devrag.eval_mining import mine_edit_cases
+    from devrag.stores.metadata_db import MetadataDB
+    config = load_config(project_dir=Path.cwd())
+    meta = MetadataDB(str(Path("~/.local/share/devrag/metadata.db").expanduser()))
+    repos = dict(meta.get_all_repos())
+    if not repos:
+        typer.echo("No code repos registered. Run 'devrag index repo .' first.", err=True)
+        raise typer.Exit(1)
+    cases = mine_edit_cases(Path(logs_dir or config.sessions.logs_dir), repos, max_files=max_files)
+    out = Path(output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(cases, indent=1))
+    typer.echo(f"Mined {len(cases)} candidate cases from {len(repos)} registered repos -> {output}")
+
+
 @eval_app.command("compare")
 def eval_compare(
     file_a: str = typer.Argument(..., help="First results file"),
