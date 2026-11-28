@@ -12,7 +12,8 @@ FILES = [
     ("api", "tests/test_client.py", "def connect(fake):\n    return fake\n"),
     ("web", "src/server.py", "class Server:\n    def close(self):\n        return 2\n\n\ndef connect(port):\n    return port\n"),
     ("infra", "main.tf", 'resource "aws_s3_bucket" "logs" {\n  bucket = "x"\n}\n'),
-    ("rails", "app/report.rb", "class Report\n  def build; end\nend\n"),
+    ("shop", "app/report.php", "<?php class Report {}\n"),
+    ("rails", "app/report.rb", "class Admin::Report\n  def build; end\nend\n"),
 ]
 
 
@@ -57,7 +58,12 @@ def test_dotted_terraform_name_is_matched_whole(store):
     assert _locations(find_symbol(store, "resource.aws_s3_bucket.logs")) == [("infra", "main.tf")]
 
 
-@pytest.mark.parametrize("symbol", ["conn", "Connect", "", "  ", "report.rb", ".close", "Server."])
+@pytest.mark.parametrize("symbol", ["Report", "Admin::Report", "Report#build", "Admin::Report#build"])
+def test_ruby_names_match_bare_and_scoped(store, symbol):
+    assert _locations(find_symbol(store, symbol)) == [("rails", "app/report.rb")]
+
+
+@pytest.mark.parametrize("symbol", ["conn", "Connect", "", "  ", "report.php", ".close", "Server."])
 def test_partial_wrong_case_blank_and_filenames_do_not_match(store, symbol):
     assert find_symbol(store, symbol) == []
 
@@ -84,7 +90,8 @@ def test_many_matches_render_locations_only_and_report_the_cut(store):
 def test_no_match_says_which_languages_lack_symbols():
     out = format_symbols("Report", [])
     assert "No definition of `Report`" in out
-    assert "ruby" in out
+    assert "php" in out
+    assert "ruby" not in out
     assert "python" not in out
 
 

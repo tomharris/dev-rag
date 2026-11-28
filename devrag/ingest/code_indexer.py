@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,10 @@ _LICENSE_HEADER_MARKERS = (
     "gnu general public license",
     "without warranties or conditions of any kind",
     "spdx-license-identifier",
+)
+
+_RUBY_MAGIC_COMMENT = re.compile(
+    r"#\s*(typed|frozen_string_literal|warn_indent|shareable_constant_value):"
 )
 
 # ---------------------------------------------------------------------------
@@ -172,6 +177,12 @@ ENTITY_NODE_TYPES: dict[str, list[str]] = {
         "constructor_declaration",
         "property_declaration",
     ],
+    "ruby": [
+        "class",
+        "module",
+        "method",
+        "singleton_method",
+    ],
 }
 
 # Entity nodes we still descend into, because their members are separate
@@ -181,6 +192,7 @@ _CONTAINER_NODE_TYPES = frozenset({
     "impl_item", "trait_item", "type_declaration",  # Rust / Go
     "module_block", "structure_block", "interface_block",  # VB
     "struct_declaration", "interface_declaration", "record_declaration",  # C#
+    "module",  # Ruby
 })
 
 # Wrappers that are never an entity in their own right: we descend through them
@@ -249,6 +261,10 @@ def _get_entity_name(node: Node, language: str) -> str | None:
     # Direct name field (works for most languages)
     name_node = node.child_by_field_name("name")
     if name_node is not None:
+        # Ruby `class Admin::Report`: the scope goes to parent_entity, so it
+        # reads the same as `module Admin; class Report`.
+        if language == "ruby" and name_node.type == "scope_resolution":
+            name_node = name_node.child_by_field_name("name")
         return name_node.text.decode("utf-8", errors="replace")
 
     # TypeScript/JS export_statement wraps the real declaration
@@ -303,7 +319,14 @@ def _find_parent_class(node: Node, language: str) -> str | None:
             "class_declaration", "struct_declaration",
             "record_declaration", "interface_declaration",
         },
+        "ruby": {"class", "module"},
     }
+    if language == "ruby":
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type == "scope_resolution":
+            scope = name_node.child_by_field_name("scope")
+            if scope is not None:
+                return scope.text.decode("utf-8", errors="replace").split("::")[-1]
     enclosing = class_types.get(language, set())
     parent = node.parent
     while parent is not None:
@@ -336,6 +359,33 @@ def _is_comment_node(node_type: str) -> bool:
     return node_type == "comment" or node_type.endswith("_comment")
 
 
+def _is_ruby_namespace(node: Node) -> bool:
+    """True for a Ruby module holding nothing but classes and modules.
+
+    Its chunk would only repeat the text of the members it wraps.
+    """
+    if node.type != "module":
+        return False
+    body = node.child_by_field_name("body")
+    return body is None or all(
+        c.type in ("class", "module") or _is_comment_node(c.type) for c in body.named_children
+    )
+
+
+def _has_ruby_top_level_code(root: Node) -> bool:
+    """True if code sits outside every entity (RSpec, ActiveAdmin, routes, scripts)."""
+    for child in root.named_children:
+        if child.type in ENTITY_NODE_TYPES["ruby"] or _is_comment_node(child.type):
+            continue
+        if child.type == "call":
+            method = child.child_by_field_name("method")
+            if child.child_by_field_name("receiver") is None and method is not None \
+                    and method.text in (b"require", b"require_relative", b"load"):
+                continue
+        return True
+    return False
+
+
 def _hoist_to_doc_anchor(node: Node, target_types: list[str], language: str) -> Node:
     """Rise to the outermost wrapper that shares *node*'s end, for doc lookup.
 
@@ -354,6 +404,9 @@ def _hoist_to_doc_anchor(node: Node, target_types: list[str], language: str) -> 
     while True:
         parent = current.parent
         if parent is None or parent.end_byte != current.end_byte:
+            return current
+        # Ruby's body ends exactly where its last member does, but is no wrapper.
+        if parent.type == "body_statement":
             return current
         if (
             parent.type not in _TRANSPARENT_WRAPPER_NODE_TYPES
@@ -395,6 +448,10 @@ def _leading_doc_comment(
     current = anchor
     while True:
         prev = current.prev_sibling
+        # A comment before Ruby's first member is a sibling of the body itself.
+        if prev is None and current.parent is not None and current.parent.type == "body_statement":
+            current = current.parent
+            prev = current.prev_sibling
         if prev is None:
             break
         if not source[prev.start_byte:prev.end_byte].strip():
@@ -455,6 +512,9 @@ def _collect_entity_nodes(
         # Treat export_statement as transparent wrapper — descend into
         # children so the real declaration is collected, not the wrapper.
         if node.type in _TRANSPARENT_WRAPPER_NODE_TYPES:
+            stack.extend(reversed(node.children))
+            continue
+        if language == "ruby" and _is_ruby_namespace(node):
             stack.extend(reversed(node.children))
             continue
         if node.type in target_types and _get_entity_name(node, language):
@@ -548,7 +608,10 @@ def extract_chunks_from_file(
     chunks: list[Chunk] = []
     str_file_path = stored_path or str(file_path)
 
-    if index_file_headers:
+    if language == "ruby" and _has_ruby_top_level_code(tree.root_node):
+        chunks.extend(_whole_file_chunk(file_path, source, language, repo_name, max_tokens,
+                                        stored_path=stored_path))
+    elif index_file_headers:
         header = _file_header_chunk(
             tree.root_node, file_path, source, language, repo_name, max_tokens,
             stored_path=str_file_path,
@@ -656,6 +719,7 @@ def _file_header_chunk(
     lines = [
         ln for ln in text.splitlines()
         if not ln.startswith("#!") and "coding:" not in ln
+        and not (language == "ruby" and _RUBY_MAGIC_COMMENT.match(ln))
     ]
     text = "\n".join(lines).strip()
     if len(text) < FILE_HEADER_MIN_CHARS:
