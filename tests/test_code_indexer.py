@@ -942,3 +942,111 @@ def test_reindex_after_path_change_removes_absolute_path_chunks(tmp_dir, indexer
     assert stats.files_removed == 1
     assert meta.get_chunks_for_file(str(repo / "main.py"), repo="r") == []
     assert meta.get_indexed_files_for_repo("r") == ["main.py"]
+
+
+def _ruby_chunks(tmp_dir, source, **kwargs):
+    path = tmp_dir / "sample.rb"
+    path.write_text(source)
+    return extract_chunks_from_file(path, **kwargs)
+
+
+def _named(chunks, name):
+    (chunk,) = [c for c in chunks if c.metadata["entity_name"] == name]
+    return chunk
+
+
+def test_ruby_extracts_classes_methods_and_singleton_methods(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, (
+        "class Report < Base\n"
+        "  def build\n    1\n  end\n"
+        "  def self.call(x)\n    x\n  end\n"
+        "  class << self\n    def make; end\n  end\n"
+        "  private def hidden; end\n"
+        "  def name=(v); end\n"
+        "end\n"
+        "def top; end\n"
+    ))
+    assert [(c.metadata["entity_name"], c.metadata.get("parent_entity")) for c in chunks] == [
+        ("Report", None), ("build", "Report"), ("call", "Report"), ("make", "Report"),
+        ("hidden", "Report"), ("name=", "Report"), ("top", None),
+    ]
+
+
+def test_ruby_compact_class_name_splits_into_name_and_parent(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, "class Admin::Billing::Report\n  def build; end\nend\n")
+    assert _named(chunks, "Report").metadata["parent_entity"] == "Billing"
+    assert _named(chunks, "build").metadata["parent_entity"] == "Report"
+
+
+def test_ruby_namespace_only_module_is_not_an_entity(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, (
+        "module Admin\n  # docs\n  module Billing\n    class Report\n    end\n  end\nend\n"
+    ))
+    assert [(c.metadata["entity_name"], c.metadata.get("parent_entity")) for c in chunks] == [
+        ("Report", "Billing"),
+    ]
+
+
+def test_ruby_module_with_behavior_is_an_entity(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, "module Util\n  LIMIT = 3\n  class Inner; end\nend\n")
+    assert [c.metadata["entity_name"] for c in chunks] == ["Util", "Inner"]
+
+
+def test_ruby_file_of_only_empty_namespaces_keeps_whole_file_chunk(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, "module Admin\n  module Billing\n  end\nend\n")
+    assert "module Billing" in chunks[0].text
+
+
+@pytest.mark.parametrize("code", [
+    "RSpec.describe Report do\n  it 'works' do\n  end\nend",
+    "RSpec.describe(Report) { it('works') }",
+    "Bundler.require(:works)",
+    "token = fetch(:works)",
+])
+def test_ruby_top_level_code_keeps_whole_file_chunk_alongside_entities(tmp_dir, code):
+    chunks = _ruby_chunks(tmp_dir, f"{code}\ndef helper; end\n")
+    assert {(c.metadata["entity_name"], c.metadata["entity_type"]) for c in chunks} == {
+        ("sample.rb", "file"), ("helper", "method"),
+    }
+    assert "works" in chunks[0].text
+
+
+def test_ruby_plain_class_file_has_no_whole_file_chunk(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, "require 'json'\nclass Report\n  def build; end\nend\n")
+    assert "file" not in {c.metadata["entity_type"] for c in chunks}
+
+
+def test_ruby_methods_each_get_their_own_doc_comment(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, (
+        "# About the class.\nclass Report\n"
+        "  # First doc.\n  def first; end\n\n"
+        "  # Middle doc.\n  def middle; end\n\n"
+        "  def undocumented; end\n\n"
+        "  # Last doc.\n  def last; end\nend\n"
+    ))
+    docs = {
+        name: [d for d in ("About", "First doc", "Middle doc", "Last doc") if d in _named(chunks, name).text]
+        for name in ("first", "middle", "undocumented", "last")
+    }
+    assert docs == {
+        "first": ["First doc"], "middle": ["Middle doc"], "undocumented": [], "last": ["Last doc"],
+    }
+    assert "About the class." in _named(chunks, "Report").text
+
+
+def test_ruby_undocumented_last_method_does_not_take_the_first_methods_comment(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, "class A\n  # First doc.\n  def x; end\n  def y; end\nend\n")
+    assert "First doc" not in _named(chunks, "y").text
+
+
+def test_ruby_magic_comments_are_not_a_file_header(tmp_dir):
+    chunks = _ruby_chunks(tmp_dir, (
+        "# typed: strict\n# frozen_string_literal: true\n\nclass Report\nend\n"
+    ))
+    assert [c.metadata["entity_name"] for c in chunks] == ["Report"]
+
+
+def test_ruby_magic_comments_are_stripped_from_a_real_header(tmp_dir):
+    doc = "# Carries subscription operations over Action Cable."
+    chunks = _ruby_chunks(tmp_dir, f"# typed: strict\n\n{doc}\nmodule Admin\n  class Report; end\nend\n")
+    assert [c.text for c in chunks if c.metadata["entity_type"] == "module_doc"] == [doc]
