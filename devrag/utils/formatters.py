@@ -166,6 +166,33 @@ def format_search_results(results: list[SearchResult]) -> str:
     return "\n".join(lines)
 
 
+# Above this many matches, list locations instead of printing bodies.
+_SYMBOL_BODY_LIMIT = 3
+
+
+def format_symbols(symbol: str, results: list[SearchResult], limit: int = 20) -> str:
+    if not results:
+        from devrag.ingest.code_indexer import ENTITY_NODE_TYPES, LANGUAGE_EXTENSIONS
+        unsupported = sorted(set(LANGUAGE_EXTENSIONS.values()) - set(ENTITY_NODE_TYPES))
+        return (
+            f"No definition of `{symbol}` in the index. Names match exactly and are "
+            f"case-sensitive. Not indexed by symbol, use search instead: {', '.join(unsupported)}."
+        )
+    if len(results) <= _SYMBOL_BODY_LIMIT:
+        return format_search_results(results)
+    lines = []
+    for r in results[:limit]:
+        parent = r.metadata.get("parent_entity", "")
+        suffix = f" (in {parent})" if parent else ""
+        lines.append(
+            f"- {_located(r.metadata)}:{r.metadata.get('line_range', '')}{suffix}: "
+            f"`{r.metadata.get('signature', '')}`"
+        )
+    if len(results) > limit:
+        lines.append(f"... {len(results) - limit} more. Narrow with a repo or Parent.name.")
+    return "\n".join(lines)
+
+
 def format_index_stats(stats: IndexStats) -> str:
     parts = [
         f"Scanned {stats.files_scanned} files",
