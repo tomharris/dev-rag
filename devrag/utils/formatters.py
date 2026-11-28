@@ -17,153 +17,166 @@ def _located(metadata: dict) -> str:
     return file_path or "unknown"
 
 
-def format_search_results(results: list[SearchResult]) -> str:
+_CHARS_PER_TOKEN = 4
+_MAX_BODY_LINES = 50
+# What every result shows, however small the token budget.
+_SNIPPET_LINES = 5
+_SNIPPET_CHARS = 400
+_INDEX_TRUNCATED = "\n# ... (truncated)"
+
+
+def _header(i: int, r: SearchResult) -> tuple[list[str], str]:
+    """Return a result's heading lines and its code-fence language."""
+    md = r.metadata
+    chunk_type = md.get("chunk_type", "")
+    extra: list[str] = []
+    fence = ""
+    if "issue_number" in md and chunk_type in ("description", "comment"):
+        title = f"[Issue #{md.get('issue_number', '?')}] "
+        if chunk_type == "comment":
+            title += f"Comment by {md.get('comment_author', '')}"
+        else:
+            title += f"{md.get('issue_title', '')} (by {md.get('issue_author', '')})"
+    elif "ticket_key" in md and chunk_type in ("description", "comment"):
+        title = f"[Jira {md.get('ticket_key', '?')}] "
+        if chunk_type == "comment":
+            title += f"Comment by {md.get('comment_author', '')}"
+        else:
+            title += md.get("ticket_summary", "")
+    elif chunk_type == "session_exchange":
+        title = f"[Session {str(md.get('session_id', '?'))[:8]}] {md.get('project_dir', '')}"
+        if md.get("git_branch"):
+            title += f" ({md['git_branch']})"
+        if md.get("timestamp"):
+            extra.append(f"*{md['timestamp']}*")
+    elif chunk_type in ("slack_thread", "slack_window"):
+        kind = "thread" if chunk_type == "slack_thread" else "conversation"
+        title = f"[Slack #{md.get('channel_name', '?')}] {kind}"
+        participants = md.get("participants", [])
+        if participants:
+            names = ", ".join(participants) if isinstance(participants, list) else str(participants)
+            title += f" ({names})"
+    elif chunk_type == "slite_page":
+        title = f"[Slite] {md.get('page_title', 'Untitled')}"
+        if md.get("section_path"):
+            extra.append(f"*Section: {md['section_path']}*")
+        if md.get("page_url"):
+            extra.append(f"*URL: {md['page_url']}*")
+    elif chunk_type in ("diff", "description", "review_comment"):
+        fence = "diff"
+        file_path = _located(md) if md.get("file_path") else ""
+        title = f"[PR #{md.get('pr_number', '?')}] "
+        if chunk_type == "review_comment":
+            title += f"Review comment by {md.get('reviewer', '')} on {file_path}"
+        elif chunk_type == "description":
+            title += f"{md.get('pr_title', '')} (by {md.get('pr_author', '')})"
+        else:
+            title += f"{md.get('pr_title', '')} — {file_path}"
+    elif chunk_type == "document":
+        section_path = md.get("section_path", "")
+        title = f"[{md.get('entity_name', section_path)}] {_located(md)}"
+        if section_path:
+            extra.append(f"*Section: {section_path}*")
+    else:
+        fence = md.get("language", "")
+        location = _located(md)
+        # line_range is a pre-formatted "start-end" string, not a pair —
+        # indexing it yields the first two *characters*.
+        if md.get("line_range"):
+            location += f":{md['line_range']}"
+        title = f"{md.get('entity_name', '')} ({location})"
+    return [f"### {i}. {title} `{r.chunk_id}`", *extra], fence
+
+
+def _render_result(i: int, r: SearchResult, max_lines: int, max_chars: int | None) -> str:
+    """Render one result with its body cut to *max_lines* and *max_chars*."""
+    header, fence = _header(i, r)
+    text = r.text.strip()
+    index_truncated = text.endswith(_INDEX_TRUNCATED)
+    lines = text.removesuffix(_INDEX_TRUNCATED).split("\n")
+    shown: list[str] = []
+    used = 0
+    for line in lines[:max_lines]:
+        if max_chars is not None and used + len(line) + 1 > max_chars:
+            if not shown:
+                shown.append(line[:max_chars])
+            break
+        shown.append(line)
+        used += len(line) + 1
+    cut = shown != lines
+    signature = r.metadata.get("signature", "")
+    if cut and signature and not any(signature in line for line in shown):
+        shown.append(f"...\n{signature[:_SNIPPET_CHARS]}")
+    # Only code can be re-read in full; other chunks end where the index does.
+    if cut or (index_truncated and r.metadata.get("entity_type")):
+        shown.append(f'# ... (truncated, get_chunk "{r.chunk_id}" for the rest)')
+    elif index_truncated:
+        shown.append("# ... (truncated)")
+    return "\n".join([*header, f"```{fence}", *shown, "```", ""])
+
+
+def format_search_results(results: list[SearchResult], max_tokens: int = 0) -> str:
+    """Render results, spending *max_tokens* (0 = unlimited) on bodies in rank order.
+
+    Every result keeps its heading and a snippet, so a budget too small for
+    those is exceeded.
+    """
     if not results:
         return "No results found."
-    lines: list[str] = []
+    if max_tokens <= 0:
+        return "\n".join(
+            _render_result(i, r, _MAX_BODY_LINES, None) for i, r in enumerate(results, 1)
+        )
+    rendered = [
+        _render_result(i, r, _SNIPPET_LINES, _SNIPPET_CHARS) for i, r in enumerate(results, 1)
+    ]
+    spare = max_tokens * _CHARS_PER_TOKEN - len("\n".join(rendered))
     for i, r in enumerate(results, 1):
-        chunk_type = r.metadata.get("chunk_type", "")
-        if "issue_number" in r.metadata and chunk_type in ("description", "comment"):
-            issue_num = r.metadata.get("issue_number", "?")
-            issue_title = r.metadata.get("issue_title", "")
-            if chunk_type == "comment":
-                comment_author = r.metadata.get("comment_author", "")
-                lines.append(f"### {i}. [Issue #{issue_num}] Comment by {comment_author}")
-            else:
-                issue_author = r.metadata.get("issue_author", "")
-                lines.append(f"### {i}. [Issue #{issue_num}] {issue_title} (by {issue_author})")
-            lines.append("```")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-        elif "ticket_key" in r.metadata and chunk_type in ("description", "comment"):
-            ticket_key = r.metadata.get("ticket_key", "?")
-            ticket_summary = r.metadata.get("ticket_summary", "")
-            if chunk_type == "comment":
-                comment_author = r.metadata.get("comment_author", "")
-                lines.append(f"### {i}. [Jira {ticket_key}] Comment by {comment_author}")
-            else:
-                lines.append(f"### {i}. [Jira {ticket_key}] {ticket_summary}")
-            lines.append("```")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-        elif chunk_type == "session_exchange":
-            session_id = r.metadata.get("session_id", "?")
-            project_dir = r.metadata.get("project_dir", "")
-            timestamp = r.metadata.get("timestamp", "")
-            git_branch = r.metadata.get("git_branch", "")
-            header = f"### {i}. [Session {str(session_id)[:8]}] {project_dir}"
-            if git_branch:
-                header += f" ({git_branch})"
-            lines.append(header)
-            if timestamp:
-                lines.append(f"*{timestamp}*")
-            lines.append("```")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-        elif chunk_type in ("slack_thread", "slack_window"):
-            channel_name = r.metadata.get("channel_name", "?")
-            participants = r.metadata.get("participants", [])
-            kind = "thread" if chunk_type == "slack_thread" else "conversation"
-            header = f"### {i}. [Slack #{channel_name}] {kind}"
-            if participants:
-                names = ", ".join(participants) if isinstance(participants, list) else str(participants)
-                header += f" ({names})"
-            lines.append(header)
-            lines.append("```")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-        elif chunk_type == "slite_page":
-            page_title = r.metadata.get("page_title", "Untitled")
-            section_path = r.metadata.get("section_path", "")
-            page_url = r.metadata.get("page_url", "")
-            lines.append(f"### {i}. [Slite] {page_title}")
-            if section_path:
-                lines.append(f"*Section: {section_path}*")
-            if page_url:
-                lines.append(f"*URL: {page_url}*")
-            lines.append("```")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-        elif chunk_type in ("diff", "description", "review_comment"):
-            pr_num = r.metadata.get("pr_number", "?")
-            pr_title = r.metadata.get("pr_title", "")
-            file_path = _located(r.metadata) if r.metadata.get("file_path") else ""
-            if chunk_type == "review_comment":
-                reviewer = r.metadata.get("reviewer", "")
-                lines.append(f"### {i}. [PR #{pr_num}] Review comment by {reviewer} on {file_path}")
-            elif chunk_type == "description":
-                pr_author = r.metadata.get("pr_author", "")
-                lines.append(f"### {i}. [PR #{pr_num}] {pr_title} (by {pr_author})")
-            else:
-                lines.append(f"### {i}. [PR #{pr_num}] {pr_title} — {file_path}")
-            lines.append("```diff")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-        elif chunk_type == "document":
-            file_path = _located(r.metadata)
-            section_path = r.metadata.get("section_path", "")
-            entity_name = r.metadata.get("entity_name", section_path)
-            lines.append(f"### {i}. [{entity_name}] {file_path}")
-            if section_path:
-                lines.append(f"*Section: {section_path}*")
-            lines.append("```")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-        else:
-            file_path = _located(r.metadata)
-            # line_range is a pre-formatted "start-end" string, not a pair —
-            # indexing it yields the first two *characters*.
-            line_range = r.metadata.get("line_range", "")
-            entity_name = r.metadata.get("entity_name", "")
-            language = r.metadata.get("language", "")
-            location = file_path
-            if line_range:
-                location += f":{line_range}"
-            lines.append(f"### {i}. {entity_name} ({location})")
-            lines.append(f"```{language}")
-            text_lines = r.text.strip().split("\n")
-            preview = "\n".join(text_lines[:50])
-            if len(text_lines) > 50:
-                preview += "\n# ... (truncated)"
-            lines.append(preview)
-            lines.append("```")
-            lines.append("")
-    return "\n".join(lines)
+        if spare <= 0:
+            break
+        snippet = rendered[i - 1]
+        # The marker and signature can overhang, so shrink until it really fits.
+        room = spare + min(len(snippet), _SNIPPET_CHARS)
+        while room > _SNIPPET_CHARS:
+            fuller = _render_result(i, r, _MAX_BODY_LINES, room)
+            over = len(fuller) - len(snippet) - spare
+            if over <= 0:
+                if len(fuller) > len(snippet):
+                    rendered[i - 1] = fuller
+                    spare -= len(fuller) - len(snippet)
+                break
+            room -= over
+    return "\n".join(rendered)
+
+
+def format_chunk(chunk_id: str, found, start_line: int = 0, max_tokens: int = 4000) -> str:
+    """Render a `FoundChunk`, paging by *start_line* when it exceeds *max_tokens*."""
+    if found is None:
+        return f"No chunk with id `{chunk_id}`. Re-run the search: ids change on re-index."
+    header, fence = _header(1, found.result)
+    head = [header[0].replace("### 1. ", "### ", 1), *header[1:]]
+    if found.note:
+        head.append(f"*{found.note}*")
+    last_line = found.first_line + len(found.lines) - 1
+    start = max(start_line, found.first_line)
+    if start > last_line:
+        return "\n".join([*head, f"This chunk covers lines {found.first_line}-{last_line}."])
+    # Room for the closing fence and the continuation line.
+    room = max_tokens * _CHARS_PER_TOKEN - len("\n".join(head)) - 120
+    shown: list[str] = []
+    for line in found.lines[start - found.first_line:]:
+        if room < len(line) + 1:
+            if not shown:
+                shown.append(line[:max(room, _SNIPPET_CHARS)])
+            break
+        shown.append(line)
+        room -= len(line) + 1
+    out = [*head, f"```{fence}", *shown, "```"]
+    next_line = start + len(shown)
+    if next_line <= last_line:
+        out.append(f"Lines {start}-{next_line - 1} of {found.first_line}-{last_line}; "
+                   f"continue with start_line={next_line} .")
+    return "\n".join(out)
 
 
 # Above this many matches, list locations instead of printing bodies.
@@ -186,7 +199,7 @@ def format_symbols(symbol: str, results: list[SearchResult], limit: int = 20) ->
         suffix = f" (in {parent})" if parent else ""
         lines.append(
             f"- {_located(r.metadata)}:{r.metadata.get('line_range', '')}{suffix}: "
-            f"`{r.metadata.get('signature', '')}`"
+            f"`{r.metadata.get('signature', '')}` id `{r.chunk_id}`"
         )
     if len(results) > limit:
         lines.append(f"... {len(results) - limit} more. Narrow with a repo or Parent.name.")

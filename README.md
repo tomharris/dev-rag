@@ -100,6 +100,8 @@ devrag search "query" --scope docs         # Documents only
 devrag search "query" --scope sessions     # Claude Code session logs only
 devrag search "query" --top-k 10           # More results
 devrag symbol Client.connect               # Where a symbol is defined (exact name)
+devrag search "query" --max-tokens 1000    # Cap output; lower results become snippets
+devrag chunk 1a2b3c4d5e6f7a8b              # One result in full, by its id
 
 # Narrow with metadata filters (all optional, AND-combined)
 devrag search "auth" --repo myrepo --chunk-type diff
@@ -569,6 +571,7 @@ vector_store:
 retrieval:
   top_k: 20                     # Candidates before reranking
   final_k: 5                    # Results after reranking (dedup runs on the full pool first)
+  max_result_tokens: 0          # Approximate output size; 0 = unlimited
   rerank: true
   reranker_model: cross-encoder/ms-marco-MiniLM-L-6-v2
   reranker_max_length: 512      # Cross-encoder token limit; raise for longer chunks
