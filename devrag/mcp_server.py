@@ -24,11 +24,12 @@ from devrag.retrieve.hybrid_search import HybridSearch, search_rank_dedupe
 from devrag.retrieve.metrics import log_search
 from devrag.retrieve.query_router import QueryRouter
 from devrag.retrieve.reranker import Reranker
+from devrag.retrieve.symbols import find_symbol as _find_symbol
 from devrag.stores.qdrant_store import QdrantStore
 from devrag.stores.metadata_db import MetadataDB
 from devrag.utils.git import infer_repo
 from devrag.utils.http import resolve_verify
-from devrag.utils.formatters import format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats
+from devrag.utils.formatters import format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
 from devrag.utils.github import GitHubClient
 from devrag.utils.jira_client import JiraClient
 from devrag.utils.slack_client import SlackClient
@@ -108,6 +109,12 @@ def _get_reranker() -> Reranker:
             max_length=config.retrieval.reranker_max_length,
         )
     return _reranker
+
+
+def _preferred_repo() -> str:
+    if _default_prefer_repo is not None:
+        return _default_prefer_repo
+    return infer_repo(Path.cwd(), _get_metadata_db().get_all_repos())
 
 
 @mcp.tool
@@ -190,11 +197,7 @@ def search(
     # When no explicit repo filter is given, softly prefer the repo the server runs in.
     prefer_repo = ""
     if not repo and config.retrieval.repo_boost:
-        prefer_repo = (
-            _default_prefer_repo
-            if _default_prefer_repo is not None
-            else infer_repo(Path.cwd(), _get_metadata_db().get_all_repos())
-        )
+        prefer_repo = _preferred_repo()
     timings: dict = {}
     results = search_rank_dedupe(hybrid, reranker, query, collections, where, config, final_k,
                                  prefer_repo, timings=timings,
@@ -203,6 +206,24 @@ def search(
         log_search(_get_metadata_db(), query, collections, router.classify(query, scope=scope),
                    timings, len(results))
     return format_search_results(results)
+
+
+@mcp.tool
+def find_symbol(symbol: str, repo: str = "") -> str:
+    """Find where a function, class, method or type is defined, by exact name.
+
+    Use this instead of search when you already know the symbol's name. Covers
+    every indexed repo. Returns definitions only, not usages. Up to 3 matches
+    include their source; more are listed as locations with signatures.
+
+    Args:
+        symbol: Exact, case-sensitive name, optionally qualified by its parent:
+            "connect", "Client.connect", "Client::connect".
+        repo: Optional repo name to filter results (empty = all repos).
+    """
+    results = _find_symbol(_get_vector_store(), symbol, repo=repo,
+                           prefer_repo="" if repo else _preferred_repo())
+    return format_symbols(symbol, results)
 
 
 @mcp.tool

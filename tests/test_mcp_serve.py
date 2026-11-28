@@ -38,7 +38,7 @@ def test_read_only_removes_write_tools(server_module):
     server_module.configure_server(read_only=True)
 
     after = _tool_names(server_module.mcp)
-    assert after == {"search", "status"}
+    assert after == {"search", "find_symbol", "status"}
 
 
 def test_read_write_is_the_default(server_module):

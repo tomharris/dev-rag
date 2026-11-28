@@ -160,6 +160,26 @@ def search(
     typer.echo(format_search_results(results))
 
 
+@app.command()
+def symbol(
+    name: str = typer.Argument(..., help="Exact symbol name, optionally qualified (Parent.name)"),
+    repo: str = typer.Option("", help="Filter by repo name"),
+):
+    """Find where a symbol is defined, by exact name."""
+    from devrag.config import load_config
+    from devrag.retrieve.symbols import find_symbol
+    from devrag.stores.metadata_db import MetadataDB
+    from devrag.stores.qdrant_store import QdrantStore
+    from devrag.utils.formatters import format_symbols
+    from devrag.utils.git import infer_repo
+    store = QdrantStore.from_config(load_config(project_dir=Path.cwd()))
+    prefer_repo = ""
+    if not repo:
+        meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
+        prefer_repo = infer_repo(Path.cwd(), meta.get_all_repos())
+    typer.echo(format_symbols(name, find_symbol(store, name, repo=repo, prefer_repo=prefer_repo)))
+
+
 @index_app.command("repo")
 def index_repo(
     path: str = typer.Argument(".", help="Path to repository"),
