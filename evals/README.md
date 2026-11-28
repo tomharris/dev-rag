@@ -295,3 +295,44 @@ would — but the wall is now known to be passable by *asking what the query
 wants* before spending slots. Any future edge type (an AST call graph, Stage 3)
 should ship with its own shape gate rather than expanding unconditionally; the
 measured lesson is that edges are cheap and slots are not.
+
+## Session-mined cases (local only)
+
+`devrag.jsonl` is hand-written against this repo. A second set can be mined
+from what Claude actually did in your own indexed repos. It describes private
+code, so it lives in `evals/local/` (gitignored) and is never committed.
+
+### Building one
+
+1. `devrag eval mine-sessions` pairs every user prompt in the Claude Code logs
+   with the files Claude then `Edit`ed before the next prompt. `Write` is
+   excluded, since a file created in that turn wasn't retrievable when the
+   question was asked. Sidechains, slash commands, files deleted since, and
+   `CLAUDE.md`/`README.md`-style churn are dropped.
+2. **Rewrite and review, by hand.** Most raw prompts are not queries: "yes",
+   "go ahead with 1 to 3", "pickup the next task". Each candidate carries the
+   assistant text before (`prev_assistant`) and after (`plan_text`) the prompt.
+   Rewrite it into a standalone question that names the behavior, not the file,
+   and prune expected files to the ones that answer it. Drop git/ticket admin,
+   notes-only edits, test-only fixes and duplicates. Expect to keep about half.
+3. Write the kept cases to `evals/local/sessions.jsonl`, each with
+   `filters: {"repo": <name>}`, and run it like any other set.
+
+Why not mine search → Read pairs instead: in the first run there were only 25
+real `devrag search` calls across 335 session files, and 7 with any follow-up
+Read/Edit. Too few. Claude Code also prunes logs after 30 days
+(`cleanupPeriodDays`), so re-run the miner periodically to accumulate cases.
+
+### First result — 2026-11-28
+
+31 cases across five repos, live multi-repo index, same config as above:
+MRR 0.496, R@5 0.530. By intent, `code` scored 0.875 (n=4) and `unrouted`
+0.437 (n=18). On independent, real queries this confirms the `devrag.jsonl`
+finding that **routing is the main loss**: most real queries match no intent
+pattern and fan out to all 11 collections. Two failure shapes recur:
+
+- **Docs crowd out code.** In a script-heavy repo, plan docs, READMEs and
+  architecture notes took every slot, and the implementing script ranked 5th
+  or was absent.
+- **PR descriptions outrank the component.** A UI question returned three PR
+  descriptions before any code.
