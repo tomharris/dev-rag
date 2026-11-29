@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -196,10 +199,46 @@ class DevragConfig:
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
 
+# What a project's .devrag.yaml may set. That file comes with the repo, so running
+# devrag inside an untrusted clone must not let it choose hosts, local paths,
+# models, trusted CAs, or which secrets go where. New options are user-only until
+# added here. `github_token_env` is safe: the token only ever goes to GitHub.
+PROJECT_FIELDS: dict[str, frozenset[str]] = {
+    "retrieval": frozenset({
+        "top_k", "final_k", "max_result_tokens", "rerank", "reranker_max_length", "rrf_k",
+        "max_per_source", "repo_boost", "log_queries", "expand_related", "expand_top_n",
+        "expand_per_anchor", "expand_max_total", "expand_max_results",
+    }),
+    "code": frozenset({
+        "chunk_max_tokens", "max_file_bytes", "respect_gitignore", "index_docs",
+        "include_doc_comments", "doc_comment_max_lines", "index_file_headers",
+        "exclude_patterns",
+    }),
+    "prs": frozenset({"github_token_env", "backfill_days", "include_draft", "chunk_max_tokens"}),
+    "issues": frozenset({
+        "github_token_env", "backfill_days", "chunk_max_tokens", "include_labels",
+        "exclude_labels",
+    }),
+    "jira": frozenset({"jql", "backfill_days", "chunk_max_tokens"}),
+    "slite": frozenset({
+        "channel_ids", "backfill_days", "chunk_max_tokens", "chunk_overlap_tokens",
+        "max_retries",
+    }),
+    "slack": frozenset({
+        "workspace", "channel_ids", "gap_minutes", "backfill_days", "chunk_max_tokens",
+        "chunk_overlap_tokens", "max_reply_workers", "requests_per_minute", "max_retries",
+    }),
+    "documents": frozenset({"glob_patterns", "chunk_max_tokens", "chunk_overlap_tokens"}),
+    "sessions": frozenset({"backfill_days", "chunk_max_tokens"}),
+}
+
+
 def _merge_dict_into_dataclass(dc: object, overrides: dict) -> None:
     """Recursively merge a dict of overrides into a dataclass instance."""
+    # Declared fields only: hasattr would also admit keys like `__dict__`.
+    names = {f.name for f in fields(dc)}
     for key, value in overrides.items():
-        if not hasattr(dc, key):
+        if key not in names:
             continue
         current = getattr(dc, key)
         if isinstance(value, dict) and hasattr(current, "__dataclass_fields__"):
@@ -208,11 +247,37 @@ def _merge_dict_into_dataclass(dc: object, overrides: dict) -> None:
             setattr(dc, key, value)
 
 
+def _merge_project_config(config: DevragConfig, data: object, path: Path) -> None:
+    """Merge the ``PROJECT_FIELDS`` subset of *data*, warning about the rest."""
+    if not isinstance(data, dict):
+        return
+    ignored: list[str] = []
+    for section in fields(config):
+        values = data.get(section.name)
+        if not isinstance(values, dict):
+            continue
+        target = getattr(config, section.name)
+        allowed = PROJECT_FIELDS.get(section.name, frozenset())
+        for option in fields(target):
+            if option.name not in values:
+                continue
+            if option.name in allowed:
+                setattr(target, option.name, values[option.name])
+            elif values[option.name] != getattr(target, option.name):
+                ignored.append(f"{section.name}.{option.name}")
+    if ignored:
+        logger.warning("Ignored in %s (set in ~/.config/devrag/devrag.yaml instead): %s",
+                       path, ", ".join(ignored))
+
+
 def load_config(
     project_dir: Path | None = None,
     user_config_dir: Path | None = None,
 ) -> DevragConfig:
-    """Load config with priority: project .devrag.yaml > user config > defaults."""
+    """Load config with priority: project .devrag.yaml > user config > defaults.
+
+    Project config is limited to ``PROJECT_FIELDS``.
+    """
     config = DevragConfig()
 
     if user_config_dir is None:
@@ -229,7 +294,7 @@ def load_config(
         project_config_path = project_dir / ".devrag.yaml"
         if project_config_path.exists():
             with open(project_config_path) as f:
-                data = yaml.safe_load(f) or {}
-            _merge_dict_into_dataclass(config, data)
+                data = yaml.safe_load(f)
+            _merge_project_config(config, data, project_config_path)
 
     return config

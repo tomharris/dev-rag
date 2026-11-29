@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 import transformers.utils.logging as tf_logging
 from sentence_transformers import CrossEncoder
@@ -10,6 +11,14 @@ from devrag.types import SearchResult
 
 class Reranker:
     def __init__(self, model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2", max_length: int = 512) -> None:
+        # sentence-transformers resolves a name against the cwd before the Hub, and
+        # runs Python found in a local model directory. A cloned repo containing
+        # such a path must not get that.
+        if not os.path.isabs(model_name) and os.path.lexists(model_name):
+            raise RuntimeError(
+                f"Reranker model '{model_name}' matches a path in the current directory. "
+                f"Run devrag elsewhere, or use an absolute path for a local model."
+            )
         prev_tf = tf_logging.get_verbosity()
         hf_logger = logging.getLogger("huggingface_hub.utils._http")
         prev_hf = hf_logger.level
