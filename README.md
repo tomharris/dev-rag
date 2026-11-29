@@ -617,8 +617,8 @@ code:
   respect_gitignore: true
   exclude_patterns:
     - "*.min.js"
-    - "vendor/**"
-    - "node_modules/**"
+    - "**/vendor/**"            # at any depth; "vendor/**" would match only at the repo root
+    - "**/node_modules/**"
     - "*.lock"
     - "*.generated.*"
 

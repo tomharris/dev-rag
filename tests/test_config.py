@@ -20,7 +20,7 @@ def test_default_config_has_expected_values():
     assert config.code.chunk_max_tokens == 512
     assert config.code.respect_gitignore is True
     assert "*.min.js" in config.code.exclude_patterns
-    assert "node_modules/**" in config.code.exclude_patterns
+    assert "**/node_modules/**" in config.code.exclude_patterns
 
 
 def test_load_config_from_yaml(tmp_dir):

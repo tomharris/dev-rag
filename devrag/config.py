@@ -95,8 +95,8 @@ class CodeConfig:
     index_file_headers: bool = True
     exclude_patterns: list[str] = field(default_factory=lambda: [
         "*.min.js",
-        "vendor/**",
-        "node_modules/**",
+        "**/vendor/**",
+        "**/node_modules/**",
         "*.lock",
         "*.generated.*",
     ])

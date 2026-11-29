@@ -788,18 +788,18 @@ def _whole_file_chunk(
 # CodeIndexer class
 # ---------------------------------------------------------------------------
 
+# The `**/` prefix is required: gitignore semantics root-anchor any pattern with
+# an internal slash, so "vendor/**" would miss every nested occurrence.
 _DEFAULT_EXCLUDE = [
     "*.min.js",
-    "vendor/**",
-    "node_modules/**",
+    "**/vendor/**",
+    "**/node_modules/**",
     "*.lock",
     "*.generated.*",
-    "__pycache__/**",
+    "**/__pycache__/**",
     "*.pyc",
-    ".git/**",
-    # .NET / Visual Studio generated code. The `**/` prefix is required:
-    # gitignore semantics root-anchor any pattern with an internal slash, so
-    # "My Project/**" would miss every nested occurrence.
+    "**/.git/**",
+    # .NET / Visual Studio generated code.
     "*.Designer.vb",
     "*.Designer.cs",
     "**/My Project/**",
