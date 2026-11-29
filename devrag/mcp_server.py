@@ -21,6 +21,7 @@ from devrag.ingest.slack_indexer import SlackIndexer
 from devrag.ingest.slite_indexer import SliteIndexer
 from devrag.ingest.sparse_encoder import BM25SparseEncoder
 from devrag.retrieve.chunk_lookup import get_chunk as _get_chunk
+from devrag.retrieve.freshness import check_freshness, describe_index
 from devrag.retrieve.hybrid_search import HybridSearch, search_rank_dedupe
 from devrag.retrieve.metrics import log_search
 from devrag.retrieve.query_router import QueryRouter
@@ -31,6 +32,7 @@ from devrag.stores.metadata_db import MetadataDB
 from devrag.utils.git import infer_repo
 from devrag.utils.http import resolve_verify
 from devrag.utils.formatters import format_chunk, format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
+from devrag.utils.locks import repo_lock
 from devrag.utils.github import GitHubClient
 from devrag.utils.jira_client import JiraClient
 from devrag.utils.slack_client import SlackClient
@@ -210,7 +212,8 @@ def search(
     if config.retrieval.log_queries:
         log_search(_get_metadata_db(), query, collections, router.classify(query, scope=scope),
                    timings, len(results))
-    return format_search_results(results, max_tokens or config.retrieval.max_result_tokens)
+    return format_search_results(results, max_tokens or config.retrieval.max_result_tokens,
+                                 check_freshness(results, _get_metadata_db()))
 
 
 @mcp.tool
@@ -228,7 +231,8 @@ def find_symbol(symbol: str, repo: str = "") -> str:
     """
     results = _find_symbol(_get_vector_store(), symbol, repo=repo,
                            prefer_repo="" if repo else _preferred_repo())
-    return format_symbols(symbol, results)
+    return format_symbols(symbol, results,
+                          freshness=check_freshness(results, _get_metadata_db()))
 
 
 @mcp.tool
@@ -275,8 +279,7 @@ def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_d
         sparse_encoder=_get_sparse_encoder(),
         config=config.code,
     )
-    stats = indexer.index_repo(repo_path, incremental=incremental, repo_name=name)
-    out = format_index_stats(stats)
+    doc_indexer = None
     if with_docs and config.code.index_docs:
         doc_indexer = DocIndexer(
             vector_store=_get_vector_store(),
@@ -285,11 +288,16 @@ def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_d
             sparse_encoder=_get_sparse_encoder(),
             config=config,
         )
-        doc_stats = doc_indexer.index_repo_docs(
-            repo_path, repo_name=name or repo_path.name, incremental=incremental,
-            exclude_patterns=config.code.exclude_patterns,
-        )
-        out += "\n" + format_repo_doc_stats(doc_stats)
+    repo_name = name or repo_path.name
+    with repo_lock(repo_name):
+        stats = indexer.index_repo(repo_path, incremental=incremental, repo_name=repo_name)
+        out = format_index_stats(stats)
+        if doc_indexer:
+            doc_stats = doc_indexer.index_repo_docs(
+                repo_path, repo_name=repo_name, incremental=incremental,
+                exclude_patterns=config.code.exclude_patterns,
+            )
+            out += "\n" + format_repo_doc_stats(doc_stats)
     return out
 
 
@@ -382,6 +390,7 @@ def refresh(full: bool = False) -> str:
         index_repo=_index,
         index_repo_docs=_index_docs if config.code.index_docs else None,
         remove_repo=_remove,
+        lock=repo_lock,
         full=full,
         log=lines.append,
     )
@@ -606,9 +615,11 @@ def status() -> str:
     ]
     if repos:
         lines.append(f"Indexed repos: {len(repos)}")
+        states = meta.get_repo_states()
         for repo_name, repo_path in repos:
             repo_files = meta.get_indexed_files_for_repo(repo_name)
-            lines.append(f"  {repo_name}: {len(repo_files)} files ({repo_path})")
+            lines.append(f"  {repo_name}: {len(repo_files)} files ({repo_path}) "
+                         f"{describe_index(states[repo_name])}")
     lines += [
         f"Code chunks: {chunk_count}",
         f"PR diff chunks: {pr_diff_count}",

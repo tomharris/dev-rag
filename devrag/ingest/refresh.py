@@ -10,9 +10,10 @@ wrappers that build the real dependencies and pass them in.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, ContextManager, Optional
 
 
 @dataclass
@@ -30,6 +31,7 @@ def refresh_all_repos(
     index_repo: Callable[[Path, str, bool], object],
     index_repo_docs: Optional[Callable[[Path, str, bool], object]] = None,
     remove_repo: Optional[Callable[[str], int]] = None,
+    lock: Optional[Callable[[str], ContextManager]] = None,
     full: bool = False,
     log: Optional[Callable[[str], None]] = None,
 ) -> RefreshSummary:
@@ -44,6 +46,7 @@ def refresh_all_repos(
         remove_repo: Optional; called as ``remove_repo(name)`` before a ``full``
             re-index to clear the repo's existing chunks. Ignored when not
             ``full``. Returns the chunk count removed (used only for logging).
+        lock: Optional; ``lock(name)`` is held while each repo is indexed.
         full: When ``True``, remove each repo's chunks then re-index
             non-incrementally; otherwise incremental (file-hash skip) re-index.
         log: Optional progress sink, called with human-readable lines.
@@ -70,14 +73,15 @@ def refresh_all_repos(
             summary.skipped_repos.append((name, path))
             continue
 
-        if full and remove_repo is not None:
-            removed = remove_repo(name)
-            emit(f"Cleared {removed} chunks for '{name}'.")
+        with lock(name) if lock is not None else nullcontext():
+            if full and remove_repo is not None:
+                removed = remove_repo(name)
+                emit(f"Cleared {removed} chunks for '{name}'.")
 
-        emit(f"{'Re-indexing' if full else 'Refreshing'} {name} ({path})...")
-        index_repo(repo_dir, name, incremental)
-        if index_repo_docs is not None:
-            index_repo_docs(repo_dir, name, incremental)
+            emit(f"{'Re-indexing' if full else 'Refreshing'} {name} ({path})...")
+            index_repo(repo_dir, name, incremental)
+            if index_repo_docs is not None:
+                index_repo_docs(repo_dir, name, incremental)
         summary.refreshed += 1
 
     return summary

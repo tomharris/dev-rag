@@ -33,10 +33,12 @@ def _parse_since(since: str | None) -> int | None:
 app = typer.Typer(name="devrag", help="Local RAG system for developer teams.")
 index_app = typer.Typer(help="Index code, docs, or PRs.")
 config_app = typer.Typer(help="Manage configuration.")
+hooks_app = typer.Typer(help="Manage git hooks that refresh the index.")
 auth_app = typer.Typer(help="Obtain credentials for external sources.")
 app.add_typer(index_app, name="index")
 app.add_typer(config_app, name="config")
 app.add_typer(auth_app, name="auth")
+app.add_typer(hooks_app, name="hooks")
 
 
 def _make_embedder(config):
@@ -113,6 +115,7 @@ def search(
     # so catch it here as a usage error instead of a ValueError traceback.
     if not query.strip():
         raise typer.BadParameter("query must not be empty", param_hint="QUERY")
+    from devrag.retrieve.freshness import check_freshness
     from devrag.retrieve.hybrid_search import search_rank_dedupe
     from devrag.retrieve.metrics import log_search
     from devrag.retrieve.query_router import QueryRouter
@@ -142,10 +145,7 @@ def search(
         where["channel_id"] = channel_id
     if file_path:
         where["file_path"] = file_path
-    meta = None
-    if config.retrieval.log_queries or (not repo and config.retrieval.repo_boost):
-        db_dir = Path("~/.local/share/devrag").expanduser()
-        meta = MetadataDB(str(db_dir / "metadata.db"))
+    meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
     prefer_repo = ""
     if not repo and config.retrieval.repo_boost:
         prefer_repo = infer_repo(Path.cwd(), meta.get_all_repos())
@@ -158,7 +158,8 @@ def search(
     if config.retrieval.log_queries:
         log_search(meta, query, collections, router.classify(query, scope=scope),
                    timings, len(results))
-    typer.echo(format_search_results(results, max_tokens or config.retrieval.max_result_tokens))
+    typer.echo(format_search_results(results, max_tokens or config.retrieval.max_result_tokens,
+                                     check_freshness(results, meta)))
 
 
 @app.command()
@@ -168,17 +169,17 @@ def symbol(
 ):
     """Find where a symbol is defined, by exact name."""
     from devrag.config import load_config
+    from devrag.retrieve.freshness import check_freshness
     from devrag.retrieve.symbols import find_symbol
     from devrag.stores.metadata_db import MetadataDB
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.utils.formatters import format_symbols
     from devrag.utils.git import infer_repo
     store = QdrantStore.from_config(load_config(project_dir=Path.cwd()))
-    prefer_repo = ""
-    if not repo:
-        meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
-        prefer_repo = infer_repo(Path.cwd(), meta.get_all_repos())
-    typer.echo(format_symbols(name, find_symbol(store, name, repo=repo, prefer_repo=prefer_repo)))
+    meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
+    prefer_repo = "" if repo else infer_repo(Path.cwd(), meta.get_all_repos())
+    results = find_symbol(store, name, repo=repo, prefer_repo=prefer_repo)
+    typer.echo(format_symbols(name, results, freshness=check_freshness(results, meta)))
 
 
 @app.command()
@@ -213,6 +214,7 @@ def index_repo(
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB
     from devrag.utils.formatters import format_index_stats, format_repo_doc_stats
+    from devrag.utils.locks import repo_lock
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
@@ -221,16 +223,18 @@ def index_repo(
     embedder = _make_embedder(config)
     sparse_encoder = _make_sparse_encoder(config)
     repo_path = Path(path).resolve()
+    repo_name = name or repo_path.name
     indexer = CodeIndexer(store, meta, embedder, sparse_encoder, config.code)
-    stats = indexer.index_repo(repo_path, incremental=not full, repo_name=name)
-    typer.echo(format_index_stats(stats))
-    if docs and config.code.index_docs:
-        doc_indexer = DocIndexer(store, meta, embedder, sparse_encoder, config)
-        doc_stats = doc_indexer.index_repo_docs(
-            repo_path, repo_name=name or repo_path.name, incremental=not full,
-            exclude_patterns=config.code.exclude_patterns,
-        )
-        typer.echo(format_repo_doc_stats(doc_stats))
+    with repo_lock(repo_name):
+        stats = indexer.index_repo(repo_path, incremental=not full, repo_name=repo_name)
+        typer.echo(format_index_stats(stats))
+        if docs and config.code.index_docs:
+            doc_indexer = DocIndexer(store, meta, embedder, sparse_encoder, config)
+            doc_stats = doc_indexer.index_repo_docs(
+                repo_path, repo_name=repo_name, incremental=not full,
+                exclude_patterns=config.code.exclude_patterns,
+            )
+            typer.echo(format_repo_doc_stats(doc_stats))
 
 
 @index_app.command("remove-repo")
@@ -261,24 +265,20 @@ def remove_repo(
 @index_app.command("refresh")
 def index_refresh(
     full: bool = typer.Option(False, "--full", help="Full re-embed of every registered repo (skip incremental)"),
+    path: str = typer.Option("", "--path", help="Refresh only the registered repo containing this path"),
 ):
     """Refresh all registered repos in place (incremental by default).
 
     Walks the code_repos registry and re-indexes each repo's code and docs
     without resetting external sync cursors. Missing repo directories are
     skipped with a warning rather than aborting the sweep. Use --full to force
-    a clean per-repo rebuild (remove + non-incremental re-index).
+    a clean per-repo rebuild (remove + non-incremental re-index). With --path,
+    does nothing if a refresh of that repo is already waiting to start.
     """
-    from devrag.config import load_config
-    from devrag.ingest.code_indexer import CodeIndexer
-    from devrag.ingest.doc_indexer import DocIndexer
-    from devrag.ingest.refresh import refresh_all_repos
-    from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_index_stats, format_repo_doc_stats
+    from devrag.utils.git import infer_repo
+    from devrag.utils.locks import queued_repo_lock, repo_lock
 
-    config = load_config(project_dir=Path.cwd())
-    store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
     db_dir.mkdir(parents=True, exist_ok=True)
     meta = MetadataDB(str(db_dir / "metadata.db"))
@@ -287,7 +287,31 @@ def index_refresh(
     if not repos:
         typer.echo("No code repos registered. Run 'devrag index repo .' to index code.")
         return
+    if not path:
+        _refresh_repos(repos, meta, full, lock=repo_lock)
+        return
+    name = infer_repo(Path(path), repos)
+    if not name:
+        typer.echo(f"No registered repo contains {path}.", err=True)
+        raise typer.Exit(1)
+    # Locked before the models load, so a queued refresh waits cheaply.
+    with queued_repo_lock(name) as acquired:
+        if not acquired:
+            typer.echo(f"A refresh of {name} is already queued.")
+            return
+        _refresh_repos([(name, dict(repos)[name])], meta, full, lock=None)
 
+
+def _refresh_repos(repos, meta, full, lock):
+    from devrag.config import load_config
+    from devrag.ingest.code_indexer import CodeIndexer
+    from devrag.ingest.doc_indexer import DocIndexer
+    from devrag.ingest.refresh import refresh_all_repos
+    from devrag.stores.qdrant_store import QdrantStore
+    from devrag.utils.formatters import format_index_stats, format_repo_doc_stats
+
+    config = load_config(project_dir=Path.cwd())
+    store = QdrantStore.from_config(config)
     embedder = _make_embedder(config)
     sparse_encoder = _make_sparse_encoder(config)
     indexer = CodeIndexer(store, meta, embedder, sparse_encoder, config.code)
@@ -322,6 +346,7 @@ def index_refresh(
         index_repo=_index,
         index_repo_docs=_index_docs if config.code.index_docs else None,
         remove_repo=_remove,
+        lock=lock,
         full=full,
         log=typer.echo,
     )
@@ -329,6 +354,58 @@ def index_refresh(
     if summary.skipped:
         msg += f", skipped {summary.skipped} (missing directories)"
     typer.echo(msg + ".")
+
+
+def _hook_targets(path: str, all_repos: bool) -> list[tuple[str, Path]]:
+    from devrag.stores.metadata_db import MetadataDB
+    from devrag.utils.git import infer_repo
+    meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
+    repos = meta.get_all_repos()
+    if all_repos:
+        return [(name, Path(p)) for name, p in repos if Path(p).is_dir()]
+    name = infer_repo(Path(path), repos)
+    if not name:
+        typer.echo(f"No registered repo contains {path}. Run 'devrag index repo' first.", err=True)
+        raise typer.Exit(1)
+    return [(name, Path(dict(repos)[name]))]
+
+
+def _run_hook_command(targets, action) -> None:
+    failed = False
+    for name, repo_path in targets:
+        try:
+            outcomes = action(repo_path)
+        except (ValueError, OSError) as exc:
+            typer.echo(f"{name}: skipped: {exc}", err=True)
+            failed = True
+            continue
+        for hook, outcome in outcomes or [("hooks", "nothing to do")]:
+            typer.echo(f"{name}: {hook}: {outcome}")
+    if failed:
+        raise typer.Exit(1)
+
+
+@hooks_app.command("install")
+def hooks_install(
+    path: str = typer.Argument(".", help="Path inside a registered repo"),
+    all_repos: bool = typer.Option(False, "--all", help="Every registered repo"),
+):
+    """Refresh a repo's index in the background after each commit, merge and rebase."""
+    import shutil
+    import sys
+    from devrag.utils.git_hooks import install_hooks
+    devrag = shutil.which("devrag") or str(Path(sys.argv[0]).resolve())
+    _run_hook_command(_hook_targets(path, all_repos), lambda p: install_hooks(p, devrag))
+
+
+@hooks_app.command("uninstall")
+def hooks_uninstall(
+    path: str = typer.Argument(".", help="Path inside a registered repo"),
+    all_repos: bool = typer.Option(False, "--all", help="Every registered repo"),
+):
+    """Remove the refresh hooks."""
+    from devrag.utils.git_hooks import uninstall_hooks
+    _run_hook_command(_hook_targets(path, all_repos), uninstall_hooks)
 
 
 @index_app.command("docs")
@@ -564,6 +641,7 @@ def status():
     from devrag.config import load_config
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB
+    from devrag.retrieve.freshness import describe_index
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
@@ -576,9 +654,11 @@ def status():
     ]
     if repos:
         lines.append(f"Indexed repos: {len(repos)}")
+        states = meta.get_repo_states()
         for repo_name, repo_path in repos:
             repo_files = meta.get_indexed_files_for_repo(repo_name)
-            lines.append(f"  {repo_name}: {len(repo_files)} files ({repo_path})")
+            lines.append(f"  {repo_name}: {len(repo_files)} files ({repo_path}) "
+                         f"{describe_index(states[repo_name])}")
     lines += [
         f"Code chunks: {store.count('code_chunks')}",
         f"PR diff chunks: {store.count('pr_diffs')}",

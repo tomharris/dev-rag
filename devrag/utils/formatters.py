@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from devrag.types import DocIndexStats, IndexStats, IssueSyncStats, JiraSyncStats, PRSyncStats, SearchResult, SessionSyncStats, SlackSyncStats, SliteSyncStats
+
+if TYPE_CHECKING:
+    from devrag.retrieve.freshness import Freshness
 
 
 def _located(metadata: dict) -> str:
@@ -25,7 +30,7 @@ _SNIPPET_CHARS = 400
 _INDEX_TRUNCATED = "\n# ... (truncated)"
 
 
-def _header(i: int, r: SearchResult) -> tuple[list[str], str]:
+def _header(i: int, r: SearchResult, stale: str = "") -> tuple[list[str], str]:
     """Return a result's heading lines and its code-fence language."""
     md = r.metadata
     chunk_type = md.get("chunk_type", "")
@@ -85,12 +90,15 @@ def _header(i: int, r: SearchResult) -> tuple[list[str], str]:
         if md.get("line_range"):
             location += f":{md['line_range']}"
         title = f"{md.get('entity_name', '')} ({location})"
+    if stale:
+        extra.append(f"*{stale}*")
     return [f"### {i}. {title} `{r.chunk_id}`", *extra], fence
 
 
-def _render_result(i: int, r: SearchResult, max_lines: int, max_chars: int | None) -> str:
+def _render_result(i: int, r: SearchResult, max_lines: int, max_chars: int | None,
+                   stale: str = "") -> str:
     """Render one result with its body cut to *max_lines* and *max_chars*."""
-    header, fence = _header(i, r)
+    header, fence = _header(i, r, stale)
     text = r.text.strip()
     index_truncated = text.endswith(_INDEX_TRUNCATED)
     lines = text.removesuffix(_INDEX_TRUNCATED).split("\n")
@@ -115,7 +123,8 @@ def _render_result(i: int, r: SearchResult, max_lines: int, max_chars: int | Non
     return "\n".join([*header, f"```{fence}", *shown, "```", ""])
 
 
-def format_search_results(results: list[SearchResult], max_tokens: int = 0) -> str:
+def format_search_results(results: list[SearchResult], max_tokens: int = 0,
+                          freshness: Freshness | None = None) -> str:
     """Render results, spending *max_tokens* (0 = unlimited) on bodies in rank order.
 
     Every result keeps its heading and a snippet, so a budget too small for
@@ -123,14 +132,19 @@ def format_search_results(results: list[SearchResult], max_tokens: int = 0) -> s
     """
     if not results:
         return "No results found."
+    stale = freshness.stale if freshness else {}
+    footer = [freshness.footer] if freshness and freshness.footer else []
     if max_tokens <= 0:
-        return "\n".join(
-            _render_result(i, r, _MAX_BODY_LINES, None) for i, r in enumerate(results, 1)
-        )
+        rendered = [
+            _render_result(i, r, _MAX_BODY_LINES, None, stale.get(r.chunk_id, ""))
+            for i, r in enumerate(results, 1)
+        ]
+        return "\n".join(rendered + footer)
     rendered = [
-        _render_result(i, r, _SNIPPET_LINES, _SNIPPET_CHARS) for i, r in enumerate(results, 1)
+        _render_result(i, r, _SNIPPET_LINES, _SNIPPET_CHARS, stale.get(r.chunk_id, ""))
+        for i, r in enumerate(results, 1)
     ]
-    spare = max_tokens * _CHARS_PER_TOKEN - len("\n".join(rendered))
+    spare = max_tokens * _CHARS_PER_TOKEN - len("\n".join(rendered + footer))
     for i, r in enumerate(results, 1):
         if spare <= 0:
             break
@@ -138,7 +152,7 @@ def format_search_results(results: list[SearchResult], max_tokens: int = 0) -> s
         # The marker and signature can overhang, so shrink until it really fits.
         room = spare + min(len(snippet), _SNIPPET_CHARS)
         while room > _SNIPPET_CHARS:
-            fuller = _render_result(i, r, _MAX_BODY_LINES, room)
+            fuller = _render_result(i, r, _MAX_BODY_LINES, room, stale.get(r.chunk_id, ""))
             over = len(fuller) - len(snippet) - spare
             if over <= 0:
                 if len(fuller) > len(snippet):
@@ -146,7 +160,7 @@ def format_search_results(results: list[SearchResult], max_tokens: int = 0) -> s
                     spare -= len(fuller) - len(snippet)
                 break
             room -= over
-    return "\n".join(rendered)
+    return "\n".join(rendered + footer)
 
 
 def format_chunk(chunk_id: str, found, start_line: int = 0, max_tokens: int = 4000) -> str:
@@ -183,7 +197,8 @@ def format_chunk(chunk_id: str, found, start_line: int = 0, max_tokens: int = 40
 _SYMBOL_BODY_LIMIT = 3
 
 
-def format_symbols(symbol: str, results: list[SearchResult], limit: int = 20) -> str:
+def format_symbols(symbol: str, results: list[SearchResult], limit: int = 20,
+                   freshness: Freshness | None = None) -> str:
     if not results:
         from devrag.ingest.code_indexer import ENTITY_NODE_TYPES, LANGUAGE_EXTENSIONS
         unsupported = sorted(set(LANGUAGE_EXTENSIONS.values()) - set(ENTITY_NODE_TYPES))
@@ -192,17 +207,21 @@ def format_symbols(symbol: str, results: list[SearchResult], limit: int = 20) ->
             f"case-sensitive. Not indexed by symbol, use search instead: {', '.join(unsupported)}."
         )
     if len(results) <= _SYMBOL_BODY_LIMIT:
-        return format_search_results(results)
+        return format_search_results(results, freshness=freshness)
+    stale = freshness.stale if freshness else {}
     lines = []
     for r in results[:limit]:
         parent = r.metadata.get("parent_entity", "")
         suffix = f" (in {parent})" if parent else ""
+        note = f" *{stale[r.chunk_id]}*" if r.chunk_id in stale else ""
         lines.append(
             f"- {_located(r.metadata)}:{r.metadata.get('line_range', '')}{suffix}: "
-            f"`{r.metadata.get('signature', '')}` id `{r.chunk_id}`"
+            f"`{r.metadata.get('signature', '')}` id `{r.chunk_id}`{note}"
         )
     if len(results) > limit:
         lines.append(f"... {len(results) - limit} more. Narrow with a repo or Parent.name.")
+    if freshness and freshness.footer:
+        lines.append(freshness.footer)
     return "\n".join(lines)
 
 
