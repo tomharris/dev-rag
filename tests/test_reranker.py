@@ -1,4 +1,5 @@
 import json
+import ssl
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -218,11 +219,26 @@ def test_no_remote_by_default(mock_ce_class):
 
 
 @patch("devrag.retrieve.reranker.CrossEncoder")
-def test_remote_reranker_ignores_the_configured_ca_bundle(mock_ce_class, tmp_path):
-    # A project .devrag.yaml can set network.ca_bundle; loading this one would raise.
+def test_remote_reranker_uses_the_configured_ca_bundle(mock_ce_class, tmp_path):
     bogus = tmp_path / "ca.pem"
     bogus.write_text("not a certificate")
     config = DevragConfig()
     config.network.ca_bundle = str(bogus)
     config.retrieval.remote_reranker_url = RERANK_URL
-    assert isinstance(build_reranker(config), FusedReranker)
+    with pytest.raises(ssl.SSLError):
+        build_reranker(config)
+
+
+@patch("devrag.retrieve.reranker.CrossEncoder")
+def test_reranker_refuses_a_directory_shadowing_the_model_name(mock_ce_class, tmp_path, monkeypatch):
+    (tmp_path / "cross-encoder" / "ms-marco-MiniLM-L-6-v2").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError, match="matches a path in the current directory"):
+        Reranker(model_name="cross-encoder/ms-marco-MiniLM-L-6-v2")
+    assert mock_ce_class.call_count == 0
+
+
+@patch("devrag.retrieve.reranker.CrossEncoder")
+def test_reranker_loads_a_model_from_an_absolute_path(mock_ce_class, tmp_path):
+    Reranker(model_name=str(tmp_path))
+    assert mock_ce_class.call_args.args == (str(tmp_path),)

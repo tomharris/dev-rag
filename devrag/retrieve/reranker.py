@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -20,6 +21,14 @@ REMOTE_COOLDOWN_SECONDS = 60.0
 
 class Reranker:
     def __init__(self, model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2", max_length: int = 512) -> None:
+        # sentence-transformers resolves a name against the cwd before the Hub, and
+        # runs Python found in a local model directory. A cloned repo containing
+        # such a path must not get that.
+        if not os.path.isabs(model_name) and os.path.lexists(model_name):
+            raise RuntimeError(
+                f"Reranker model '{model_name}' matches a path in the current directory. "
+                f"Run devrag elsewhere, or use an absolute path for a local model."
+            )
         prev_tf = tf_logging.get_verbosity()
         hf_logger = logging.getLogger("huggingface_hub.utils._http")
         prev_hf = hf_logger.level
@@ -63,14 +72,14 @@ class Reranker:
 class RemoteReranker:
     """Client for a Jina-style ``/v1/rerank`` endpoint (``llama-server --rerank``)."""
 
-    def __init__(self, url: str, model: str = "", timeout: float = 5.0) -> None:
+    def __init__(self, url: str, model: str = "", timeout: float = 5.0,
+                 ca_bundle: str | None = None) -> None:
         self._model = model
         self._client = httpx.Client(
             base_url=url,
             # A sleeping host never answers the connect, so fail that sooner.
             timeout=httpx.Timeout(timeout, connect=min(1.0, timeout)),
-            # Environment CAs only: a project .devrag.yaml can set network.ca_bundle.
-            verify=resolve_verify(),
+            verify=resolve_verify(ca_bundle),
         )
 
     def rank(self, query: str, documents: list[str]) -> list[tuple[int, float]]:
@@ -145,6 +154,7 @@ def build_reranker(config) -> Reranker | FusedReranker:
         retrieval.remote_reranker_url,
         model=retrieval.remote_reranker_model,
         timeout=retrieval.remote_reranker_timeout,
+        ca_bundle=config.network.ca_bundle,
     ))
 
 

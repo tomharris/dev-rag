@@ -70,7 +70,7 @@ devrag download-models          # fetch/refresh the model bundle
 devrag download-models --force  # re-download even if cached
 ```
 
-Overrides (in `~/.config/devrag/devrag.yaml` or `.devrag.yaml`):
+Overrides (in `~/.config/devrag/devrag.yaml`):
 
 ```yaml
 network:
@@ -182,7 +182,7 @@ devrag index issues owner/repo --since 30d # Custom lookback
 # Jira Cloud tickets (incremental via JQL)
 export JIRA_EMAIL=you@company.com
 export JIRA_TOKEN=your-api-token
-devrag index jira                          # Uses JQL from .devrag.yaml
+devrag index jira                          # Uses jira.jql; instance_url is user config
 devrag index jira --since 180d             # Custom lookback
 
 # Slite pages (incremental, section-aware chunking)
@@ -574,6 +574,12 @@ DevRAG uses YAML configuration with two layers (project overrides user):
 - **User config:** `~/.config/devrag/devrag.yaml`
 - **Project config:** `.devrag.yaml` (commit this to share with your team)
 
+Project config comes with the repo, so it can only set project-level options. These
+are ignored there, with a warning, and must go in user config: everything under
+`embedding`, `sparse_embedding`, `vector_store` and `network`;
+`retrieval.reranker_model` and `retrieval.remote_reranker_*`; `jira.instance_url`; `sessions.logs_dir`; and the Jira,
+Slite and Slack `*_env` options. The GitHub `github_token_env` options are allowed.
+
 ```yaml
 embedding:
   model: nomic-embed-text        # Embedding model name
@@ -592,7 +598,7 @@ retrieval:
   final_k: 5                    # Results after reranking (dedup runs on the full pool first)
   max_result_tokens: 0          # Approximate output size; 0 = unlimited
   rerank: true
-  reranker_model: cross-encoder/ms-marco-MiniLM-L-6-v2
+  reranker_model: cross-encoder/ms-marco-MiniLM-L-6-v2  # Hub name, or an absolute path
   reranker_max_length: 512      # Cross-encoder token limit; raise for longer chunks
   remote_reranker_url: ""       # Optional second reranker (see below); user config only
   remote_reranker_model: ""     # Sent as `model`, for servers hosting several
@@ -683,8 +689,7 @@ LM Studio has no rerank endpoint. If the server is down, slow or answers with
 anything unexpected, devrag warns and uses the local model alone; after a
 connection failure or timeout it waits 60 seconds before trying again. Text of
 search results is sent to the server, so use one you trust over a private network.
-A project's `.devrag.yaml` can't set the URL. For an `https` server with a
-private CA, set `SSL_CERT_FILE` (`network.ca_bundle` isn't used here).
+A project's `.devrag.yaml` can't set these options.
 
 ### Corporate proxies (TLS interception)
 

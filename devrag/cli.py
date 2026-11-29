@@ -504,7 +504,7 @@ def index_jira(
     from devrag.utils.jira_client import JiraClient
     config = load_config(project_dir=Path.cwd())
     if not config.jira.instance_url:
-        typer.echo("Error: jira.instance_url not configured in .devrag.yaml", err=True)
+        typer.echo("Error: jira.instance_url not configured in ~/.config/devrag/devrag.yaml", err=True)
         raise typer.Exit(1)
     if not config.jira.jql:
         typer.echo("Error: jira.jql not configured in .devrag.yaml", err=True)

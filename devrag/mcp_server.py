@@ -463,11 +463,11 @@ def sync_jira(since_days: int = 90) -> str:
     Uses cursor-based sync to avoid re-fetching.
 
     Requires JIRA_EMAIL and JIRA_TOKEN environment variables,
-    plus jira.instance_url and jira.jql configured in .devrag.yaml.
+    plus jira.instance_url (user config) and jira.jql configured.
     """
     config = _get_config()
     if not config.jira.instance_url:
-        return "Error: jira.instance_url not configured in .devrag.yaml."
+        return "Error: jira.instance_url not configured in ~/.config/devrag/devrag.yaml."
     if not config.jira.jql:
         return "Error: jira.jql not configured in .devrag.yaml."
     email = os.environ.get(config.jira.jira_email_env)
