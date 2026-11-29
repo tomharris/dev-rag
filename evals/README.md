@@ -461,3 +461,30 @@ boost: MRR (R@5), share of results from the preferred repo.
 | fused, pool 50 | 0.610 (0.696), 0.82 | 0.628 (0.704), 0.89 | 0.644 (0.719), 0.92 |
 
 It stays a moderate preference, so the default is unchanged.
+
+## Contextual headers and another embedder: no gain — 2026-11-29
+
+Six repos' code chunks (32,692) re-embedded into a scratch collection; other
+collections unchanged. "Headers" prepends `# repo/path` plus the module doc's
+first line (435 files have one) to the embedded and BM25 text, but not to what
+the reranker reads. "Prefixes" adds nomic's `search_query:`/`search_document:`,
+which the live embedder omits. gte is `gte-modernbert-base` (Q8_0). MRR (R@5)
+and ΔMRR against the first row, 87 queries, with the `repo` filter.
+
+| embedding | retrieval only | MiniLM, pool 20 | fused, pool 50 | fused ΔMRR |
+|---|---|---|---|---|
+| **nomic (default)** | 0.549 (0.671) | 0.574 (0.725) | 0.667 (0.773) | |
+| nomic + headers | 0.555 (0.718) | 0.579 (0.739) | 0.673 (0.765) | +0.007 [-0.005, +0.025] |
+| nomic + prefixes | 0.592 (0.666) | 0.576 (0.737) | 0.667 (0.770) | +0.000 [+0.000, +0.000] |
+| nomic + prefixes + headers | 0.572 (0.675) | 0.570 (0.722) | 0.674 (0.758) | +0.007 [-0.005, +0.025] |
+| gte | 0.573 (0.708) | 0.570 (0.722) | 0.660 (0.776) | -0.006 [-0.026, +0.011] |
+| gte + headers | 0.606 (0.704) | 0.576 (0.732) | 0.659 (0.776) | -0.008 [-0.028, +0.008] |
+
+Rows with prefixes but no headers, and gte without headers, use plain BM25.
+Nothing is adopted. Replacing the filter with `repo_boost` gives the same
+answer: fused ΔMRR is between -0.006 and +0.012, all intervals including zero.
+Across every combination run (also header-only-dense, header-only-BM25 and
+vendored chunks dropped), a handful of intervals exclude zero, mostly in
+retrieval only and none on MRR or R@5 after the fused reranker; none is
+corrected for the number tried. Reranking hides most embedding differences.
+Dropping vendored chunks (36% of these) changed fused MRR by under 0.01.
