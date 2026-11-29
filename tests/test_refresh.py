@@ -146,3 +146,26 @@ def test_empty_registry_returns_zeroed_summary():
 
     assert summary == RefreshSummary(refreshed=0, skipped=0, skipped_repos=[])
     assert rec.indexed == []
+
+
+def test_each_repo_is_indexed_under_its_own_lock(tmp_path):
+    from contextlib import contextmanager
+    events = []
+
+    @contextmanager
+    def lock(name):
+        events.append(f"lock {name}")
+        yield
+        events.append(f"unlock {name}")
+
+    refresh_all_repos(
+        [_existing(tmp_path, "alpha"), _existing(tmp_path, "beta"), ("ghost", "/nope")],
+        index_repo=lambda d, name, inc: events.append(f"code {name}"),
+        index_repo_docs=lambda d, name, inc: events.append(f"docs {name}"),
+        lock=lock,
+    )
+
+    assert events == [
+        "lock alpha", "code alpha", "docs alpha", "unlock alpha",
+        "lock beta", "code beta", "docs beta", "unlock beta",
+    ]

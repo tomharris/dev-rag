@@ -130,6 +130,20 @@ Upgrading from an older index needs no manual `reindex`: the next
 chunks and rewrites them, and PR/issue payloads are migrated in place at the
 start of the next `index prs` / `index issues` run.
 
+### Freshness
+
+Code and repo-doc results whose file changed or disappeared since it was indexed
+are marked, and output ends with the indexed commit and age per repo:
+
+```
+*Index: dev-rag @ 10506ca, 2h ago, HEAD is now abc1234*
+```
+
+`devrag hooks install` keeps the index current. Hook output goes to
+`~/.local/share/devrag/refresh-hook.log`. Existing shell hooks keep working;
+repos using `core.hooksPath` outside `.git` (husky) are skipped. Hooks need a
+Qdrant server: embedded Qdrant (`qdrant_path`) allows one process at a time.
+
 ### Indexing
 
 ```bash
@@ -142,6 +156,11 @@ devrag index repo . --no-docs              # Code only, skip the repo's docs
 devrag index remove-repo my-repo           # Remove a repo from the index (code + docs)
 devrag index refresh                       # Re-index ALL registered repos (incremental; code + docs)
 devrag index refresh --full                # Full rebuild of every registered repo (external sources untouched)
+devrag index refresh --path .              # Refresh only the registered repo containing this path
+
+# Refresh a repo in the background after each commit, merge and rebase
+devrag hooks install                       # Current repo (--all for every registered repo)
+devrag hooks uninstall                     # Remove them; other hook code is kept
 
 # `index repo` also indexes the repo's own docs (md/mdx/txt/rst/html/adoc) into
 # the documents collection, tagged with the repo name (so `search --repo <name>`

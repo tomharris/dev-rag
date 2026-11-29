@@ -24,6 +24,17 @@ def infer_repo(cwd: Path, repos: list[tuple[str, str]]) -> str:
     return best_name
 
 
+def head_commit(repo_path: Path) -> str:
+    """Return HEAD's full SHA, or ``""`` when *repo_path* isn't a git checkout."""
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=str(repo_path),
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
 def relative_to_repo(file_path: Path, repo_path: Path | None) -> str:
     """Return *file_path* as a repo-relative POSIX string.
 

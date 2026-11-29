@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass
+class RepoState:
+    path: str
+    commit: str  # "" when unknown or not a git checkout
+    last_indexed: str | None  # UTC; None until the first run finishes
 
 
 class MetadataDB:
@@ -11,7 +19,16 @@ class MetadataDB:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._migrate_add_repo_column()
         self._migrate_drop_fts()
+        self._migrate_add_indexed_commit()
         self._create_tables()
+
+    def _migrate_add_indexed_commit(self) -> None:
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(code_repos)").fetchall()}
+        if cols and "indexed_commit" not in cols:
+            self._conn.execute(
+                "ALTER TABLE code_repos ADD COLUMN indexed_commit TEXT NOT NULL DEFAULT ''"
+            )
+            self._conn.commit()
 
     def _migrate_drop_fts(self) -> None:
         """BM25 moved into Qdrant as sparse vectors. Drop the legacy FTS tables."""
@@ -76,7 +93,8 @@ class MetadataDB:
             CREATE TABLE IF NOT EXISTS code_repos (
                 repo TEXT PRIMARY KEY,
                 repo_path TEXT NOT NULL,
-                last_indexed TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                last_indexed TIMESTAMP,
+                indexed_commit TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS file_hashes (
@@ -201,10 +219,25 @@ class MetadataDB:
 
     def register_repo(self, repo: str, repo_path: str) -> None:
         self._conn.execute(
-            "INSERT OR REPLACE INTO code_repos (repo, repo_path) VALUES (?, ?)",
+            """INSERT INTO code_repos (repo, repo_path, last_indexed) VALUES (?, ?, NULL)
+               ON CONFLICT (repo) DO UPDATE SET repo_path = excluded.repo_path""",
             (repo, repo_path),
         )
         self._conn.commit()
+
+    def mark_repo_indexed(self, repo: str, commit: str) -> None:
+        self._conn.execute(
+            "UPDATE code_repos SET last_indexed = CURRENT_TIMESTAMP, indexed_commit = ? "
+            "WHERE repo = ?",
+            (commit, repo),
+        )
+        self._conn.commit()
+
+    def get_repo_states(self) -> dict[str, RepoState]:
+        rows = self._conn.execute(
+            "SELECT repo, repo_path, indexed_commit, last_indexed FROM code_repos"
+        ).fetchall()
+        return {r[0]: RepoState(path=r[1], commit=r[2], last_indexed=r[3]) for r in rows}
 
     def get_all_repos(self) -> list[tuple[str, str]]:
         rows = self._conn.execute("SELECT repo, repo_path FROM code_repos").fetchall()

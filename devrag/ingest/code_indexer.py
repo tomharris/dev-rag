@@ -13,7 +13,7 @@ from devrag.config import CodeConfig
 from devrag.stores.metadata_db import MetadataDB
 from devrag.stores.qdrant_store import QdrantStore
 from devrag.types import Chunk, IndexStats
-from devrag.utils.git import discover_files, relative_to_repo
+from devrag.utils.git import discover_files, head_commit, relative_to_repo
 
 logger = logging.getLogger(__name__)
 
@@ -845,6 +845,8 @@ class CodeIndexer:
         repo_name = repo_name or repo_path.name
 
         self._meta.register_repo(repo_name, str(repo_path))
+        # Read before the scan: a commit made during it may not be fully indexed.
+        commit = head_commit(repo_path)
 
         stats = IndexStats()
         exclude = list(self._config.exclude_patterns) + _DEFAULT_EXCLUDE
@@ -918,6 +920,7 @@ class CodeIndexer:
                 stats.files_failed += 1
                 logger.warning("Failed to index %s: %s", file_path, exc)
 
+        self._meta.mark_repo_indexed(repo_name, commit)
         return stats
 
     # ------------------------------------------------------------------
