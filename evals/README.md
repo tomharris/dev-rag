@@ -446,3 +446,18 @@ better, 3 worse at pool 50) and R@5 no worse overall. The exception is R@5 on
 the history set, 0.891 to 0.797 (n=16). Best of 8 variants here and 15 above, picked
 on the same queries it is scored on, so expect a smaller gain in use. Run
 sequentially it is 3x slower than the default.
+
+As shipped (`FusedReranker`, both models in parallel) the quality numbers are
+identical and reranking takes p50 / p95 0.84 / 1.10 s at pool 20 and
+1.58 / 2.68 s at pool 50, against 0.84 / 1.08 s for the default.
+
+`repo_boost` on fused scores, with each case's `repo` filter replaced by the
+boost: MRR (R@5), share of results from the preferred repo.
+
+| reranker | boost 0 | 0.15 (default) | 0.3 |
+|---|---|---|---|
+| MiniLM, pool 20 | 0.520 (0.621), 0.76 | 0.555 (0.655), 0.82 | 0.574 (0.670), 0.84 |
+| fused, pool 20 | 0.618 (0.649), 0.79 | 0.634 (0.661), 0.83 | 0.642 (0.683), 0.87 |
+| fused, pool 50 | 0.610 (0.696), 0.82 | 0.628 (0.704), 0.89 | 0.644 (0.719), 0.92 |
+
+It stays a moderate preference, so the default is unchanged.
