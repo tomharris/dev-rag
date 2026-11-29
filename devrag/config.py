@@ -42,6 +42,11 @@ class RetrievalConfig:
     rerank: bool = True
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     reranker_max_length: int = 512
+    # Optional second reranker, fused with the local one ("" = off). Result text
+    # is sent to this host. User config only: a project .devrag.yaml can't set it.
+    remote_reranker_url: str = ""
+    remote_reranker_model: str = ""  # sent as `model`, for servers hosting several
+    remote_reranker_timeout: float = 5.0
     rrf_k: int = 60
     max_per_source: int = 2
     repo_boost: float = 0.15  # moderate preference for the cwd repo; fraction of score spread (0 = off)
@@ -230,6 +235,10 @@ def load_config(
         if project_config_path.exists():
             with open(project_config_path) as f:
                 data = yaml.safe_load(f) or {}
+            # A cloned repo must not be able to redirect result text, which
+            # spans every indexed repo, to a host of its choosing.
+            if isinstance(data.get("retrieval"), dict):
+                data["retrieval"].pop("remote_reranker_url", None)
             _merge_dict_into_dataclass(config, data)
 
     return config

@@ -25,7 +25,7 @@ from devrag.retrieve.freshness import check_freshness, describe_index
 from devrag.retrieve.hybrid_search import HybridSearch, search_rank_dedupe
 from devrag.retrieve.metrics import log_search
 from devrag.retrieve.query_router import QueryRouter
-from devrag.retrieve.reranker import Reranker
+from devrag.retrieve.reranker import FusedReranker, Reranker, build_reranker
 from devrag.retrieve.symbols import find_symbol as _find_symbol
 from devrag.stores.qdrant_store import QdrantStore
 from devrag.stores.metadata_db import MetadataDB
@@ -45,7 +45,7 @@ _vector_store = None
 _metadata_db: MetadataDB | None = None
 _embedder: OllamaEmbedder | None = None
 _sparse_encoder: BM25SparseEncoder | None = None
-_reranker: Reranker | None = None
+_reranker: Reranker | FusedReranker | None = None
 # None = infer the preferred repo from the server's cwd (correct for a local
 # stdio server, which runs inside the repo the caller is working in). Network
 # serving sets this explicitly: the daemon's cwd says nothing about what a
@@ -103,14 +103,10 @@ def _get_sparse_encoder() -> BM25SparseEncoder:
     return _sparse_encoder
 
 
-def _get_reranker() -> Reranker:
+def _get_reranker() -> Reranker | FusedReranker:
     global _reranker
     if _reranker is None:
-        config = _get_config()
-        _reranker = Reranker(
-            model_name=config.retrieval.reranker_model,
-            max_length=config.retrieval.reranker_max_length,
-        )
+        _reranker = build_reranker(_get_config())
     return _reranker
 
 

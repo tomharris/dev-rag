@@ -594,6 +594,9 @@ retrieval:
   rerank: true
   reranker_model: cross-encoder/ms-marco-MiniLM-L-6-v2
   reranker_max_length: 512      # Cross-encoder token limit; raise for longer chunks
+  remote_reranker_url: ""       # Optional second reranker (see below); user config only
+  remote_reranker_model: ""     # Sent as `model`, for servers hosting several
+  remote_reranker_timeout: 5.0  # Seconds
   max_per_source: 2             # Max results kept per file/PR/issue/etc.
   repo_boost: 0.15              # Soft preference for the cwd repo (fraction of score spread; 0 = off)
   log_queries: true             # Record searches (timings, routed collections, intent) in query_metrics
@@ -663,6 +666,24 @@ documents:
 network:
   ca_bundle: ""                   # PEM CA bundle for all outbound HTTPS (Slack/Jira/Slite/GitHub)
 ```
+
+#### Remote reranker
+
+Set `retrieval.remote_reranker_url` to a server with a `/v1/rerank` endpoint and
+its ranking is fused with the local model's. With `top_k: 50` this was the best
+setup measured (see `evals/README.md`). For example, on a machine with a GPU:
+
+```bash
+llama-server --hf-repo jolleyboy/gte-reranker-modernbert-base-GGUF \
+  --hf-file gte-reranker-modernbert-base-f16.gguf \
+  --rerank --host 0.0.0.0 --port 8081 -c 8192 -b 8192 -ub 8192 -ngl 99
+```
+
+LM Studio has no rerank endpoint. If the server is down, slow or answers with
+anything unexpected, devrag warns and uses the local model alone; after a
+connection failure or timeout it waits 60 seconds before trying again. Text of
+search results is sent to the server, so use one you trust over a private network.
+A project's `.devrag.yaml` can't set the URL.
 
 ### Corporate proxies (TLS interception)
 

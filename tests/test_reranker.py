@@ -1,6 +1,12 @@
+import json
 from unittest.mock import MagicMock, patch
+
+import httpx
 import pytest
-from devrag.retrieve.reranker import Reranker
+import respx
+
+from devrag.config import DevragConfig
+from devrag.retrieve.reranker import FusedReranker, RemoteReranker, Reranker, build_reranker
 from devrag.types import SearchResult
 
 
@@ -76,3 +82,136 @@ def test_reranker_clear_error_when_uncached_and_offline(mock_ce_class):
     ]
     with pytest.raises(RuntimeError, match="devrag download-models"):
         Reranker(model_name="cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+
+RERANK_URL = "http://reranker.test:1234"
+
+
+def _candidates(*names):
+    return [SearchResult(chunk_id=n, text=f"text {n}", score=0.0, metadata={"n": n}) for n in names]
+
+
+class _LocalStub:
+    """Stands in for the cross-encoder model with a fixed ranking."""
+
+    def __init__(self, order):
+        self._order = order
+
+    def rank(self, query, documents):
+        return [(i, 10.0 - pos) for pos, i in enumerate(self._order)]
+
+
+def _remote_scores(*scores):
+    return httpx.Response(200, json={"results": [
+        {"index": i, "relevance_score": s} for i, s in enumerate(scores)
+    ]})
+
+
+def _fused(order, clock=lambda: 0.0, **kwargs):
+    return FusedReranker(_LocalStub(order), RemoteReranker(RERANK_URL, **kwargs), clock=clock)
+
+
+@respx.mock
+def test_fused_reranker_combines_both_rankings():
+    respx.post(f"{RERANK_URL}/v1/rerank").mock(return_value=_remote_scores(0.1, 0.5, 3.0, -2.0))
+    # local: a b c d; remote: c b a d
+    results = _fused([0, 1, 2, 3]).rerank("q", _candidates("a", "b", "c", "d"), top_k=4)
+    assert [r.chunk_id for r in results] == ["a", "c", "b", "d"]
+    assert [round(r.score, 6) for r in results] == [0.032266, 0.032266, 0.032258, 0.03125]
+    assert results[0].metadata == {"n": "a"}
+
+
+@respx.mock
+def test_fused_reranker_lets_the_remote_change_the_winner():
+    respx.post(f"{RERANK_URL}/v1/rerank").mock(return_value=_remote_scores(-5.0, 9.0, 1.0))
+    # local: a b c; remote: b c a
+    results = _fused([0, 1, 2]).rerank("q", _candidates("a", "b", "c"), top_k=2)
+    assert [r.chunk_id for r in results] == ["b", "a"]
+
+
+@respx.mock
+@pytest.mark.parametrize("model,expected", [
+    ("", {"query": "q", "documents": ["text a"]}),
+    ("gte", {"query": "q", "documents": ["text a"], "model": "gte"}),
+])
+def test_remote_reranker_sends_the_model_only_when_set(model, expected):
+    route = respx.post(f"{RERANK_URL}/v1/rerank").mock(return_value=_remote_scores(1.0))
+    RemoteReranker(RERANK_URL + "/", model=model).rank("q", ["text a"])
+    assert json.loads(route.calls.last.request.content) == expected
+
+
+@respx.mock
+@pytest.mark.parametrize("reply", [
+    httpx.ConnectError("refused"),
+    httpx.ReadTimeout("slow"),
+    httpx.Response(500, json={"results": [{"index": 0, "relevance_score": 1.0},
+                                          {"index": 1, "relevance_score": 2.0}]}),
+    httpx.Response(200, json={"error": "Unexpected endpoint or method."}),
+    httpx.Response(200, text="not json"),
+    httpx.Response(200, json=[]),
+    httpx.Response(200, json={"results": [{"index": 1, "relevance_score": 1.0}]}),
+    httpx.Response(200, json={"results": [{"index": 1, "relevance_score": 1.0}] * 2}),
+    httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 1.0},
+                                          {"index": 7, "relevance_score": 2.0}]}),
+    httpx.Response(200, text='{"results": [{"index": 0, "relevance_score": NaN},'
+                             ' {"index": 1, "relevance_score": 2.0}]}'),
+], ids=["refused", "timeout", "500", "error-body", "not-json", "list", "missing",
+        "duplicate", "out-of-range", "nan"])
+def test_fused_reranker_uses_the_local_ranking_when_the_remote_fails(reply):
+    route = respx.post(f"{RERANK_URL}/v1/rerank")
+    route.side_effect = [reply]
+    results = _fused([0, 1]).rerank("q", _candidates("a", "b"), top_k=2)
+    assert [(r.chunk_id, r.score) for r in results] == [("a", 10.0), ("b", 9.0)]
+
+
+@respx.mock
+def test_fused_reranker_skips_an_unreachable_remote_until_the_cooldown_ends():
+    now = [100.0]
+    route = respx.post(f"{RERANK_URL}/v1/rerank")
+    route.side_effect = [httpx.ConnectTimeout("asleep"), _remote_scores(1.0, 9.0)]
+    reranker = _fused([0, 1], clock=lambda: now[0])
+    reranker.rerank("q", _candidates("a", "b"))
+    now[0] = 159.0
+    reranker.rerank("q", _candidates("a", "b"))
+    assert route.call_count == 1
+    now[0] = 160.0
+    reranker.rerank("q", _candidates("a", "b"))
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_fused_reranker_retries_immediately_after_a_rejected_request():
+    route = respx.post(f"{RERANK_URL}/v1/rerank")
+    route.side_effect = [httpx.Response(400, text="too long"), _remote_scores(1.0, 9.0)]
+    reranker = _fused([0, 1])
+    reranker.rerank("q", _candidates("a", "b"))
+    reranker.rerank("q", _candidates("a", "b"))
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_fused_reranker_does_not_call_the_remote_without_candidates():
+    route = respx.post(f"{RERANK_URL}/v1/rerank").mock(return_value=_remote_scores())
+    assert _fused([]).rerank("q", []) == []
+    assert route.call_count == 0
+
+
+@respx.mock
+@patch("devrag.retrieve.reranker.CrossEncoder")
+def test_configured_remote_url_is_used(mock_ce_class):
+    mock_ce_class.return_value.rank.return_value = [
+        {"corpus_id": 0, "score": 3.0}, {"corpus_id": 1, "score": 2.0},
+        {"corpus_id": 2, "score": 1.0}]
+    respx.post(f"{RERANK_URL}/v1/rerank").mock(return_value=_remote_scores(-5.0, 9.0, 1.0))
+    config = DevragConfig()
+    config.retrieval.remote_reranker_url = RERANK_URL
+    results = build_reranker(config).rerank("q", _candidates("a", "b", "c"), top_k=1)
+    assert results[0].chunk_id == "b"
+
+
+@patch("devrag.retrieve.reranker.CrossEncoder")
+def test_no_remote_by_default(mock_ce_class):
+    mock_ce_class.return_value.rank.return_value = [{"corpus_id": 0, "score": 3.0}]
+    with respx.mock:  # any HTTP request would raise
+        results = build_reranker(DevragConfig()).rerank("q", _candidates("a"))
+    assert [(r.chunk_id, r.score) for r in results] == [("a", 3.0)]

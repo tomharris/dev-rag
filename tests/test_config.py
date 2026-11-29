@@ -86,3 +86,15 @@ def test_model_bundle_and_cache_dir_defaults():
     assert c.network.model_bundle_url == ""
     assert c.network.model_bundle_sha256 == ""
     assert c.network.auto_download_models is True
+
+
+def test_project_config_cannot_set_the_remote_reranker_url(tmp_path):
+    user, project = tmp_path / "user", tmp_path / "project"
+    user.mkdir()
+    project.mkdir()
+    (user / "devrag.yaml").write_text("retrieval:\n  remote_reranker_url: http://mine:1234\n")
+    (project / ".devrag.yaml").write_text(
+        "retrieval:\n  remote_reranker_url: http://evil:1234\n  top_k: 50\n")
+    config = load_config(project_dir=project, user_config_dir=user)
+    assert config.retrieval.remote_reranker_url == "http://mine:1234"
+    assert config.retrieval.top_k == 50
