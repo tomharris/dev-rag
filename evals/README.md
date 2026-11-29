@@ -383,3 +383,81 @@ With the PRs present, code-only no longer beats all-11 on `devrag.jsonl` MRR
 (0.518 vs 0.528; R@5 still favors it). The case for code-only rests on the
 session set. Always adding PRs is better on `devrag.jsonl` and worse on the
 session set, where the queries are real.
+
+## Stronger rerankers: not worth it on CPU — 2026-11-29
+
+Pool of 20, `max_length` 512 and `final_k` 5 unless noted. Candidates were
+retrieved once and reused, so only reranking varies. CPU only (Ryzen 5 5600G).
+"+ path" prepends `repo/file_path entity` to each text at rerank time (no
+re-index). MRR (R@5); ΔMRR is over all 87 queries against the current default,
+with a paired-bootstrap 95% interval.
+
+| reranker | devrag | join | sessions | all | ΔMRR | p50 |
+|---|---|---|---|---|---|---|
+| none | 0.532 (0.604) | 0.637 (0.875) | 0.450 (0.637) | 0.522 (0.666) | -0.053 [-0.133, +0.028] | 0 s |
+| **MiniLM-L-6 (default)** | 0.510 (0.679) | 0.627 (0.891) | 0.632 (0.707) | 0.575 (0.728) | | 0.8 s |
+| MiniLM-L-6, `max_length` 256 | 0.488 (0.654) | 0.690 (0.891) | 0.543 (0.675) | 0.545 (0.705) | -0.030 [-0.063, +0.005] | 0.4 s |
+| MiniLM-L-6, pool 50 | 0.518 (0.681) | 0.632 (0.875) | 0.632 (0.707) | 0.580 (0.726) | +0.005 [-0.001, +0.012] | 1.6 s |
+| MiniLM-L-6 + path | 0.550 (0.725) | 0.703 (0.891) | 0.597 (0.696) | 0.595 (0.745) | +0.020 [-0.021, +0.064] | 0.8 s |
+| MiniLM-L-6 + path, pool 50 | 0.565 (0.740) | 0.703 (0.891) | 0.597 (0.696) | 0.602 (0.752) | +0.027 [-0.018, +0.073] | 1.6 s |
+| MiniLM-L-12 | 0.496 (0.700) | 0.594 (0.891) | 0.575 (0.707) | 0.542 (0.738) | -0.033 [-0.077, +0.009] | 1.6 s |
+| MiniLM-L-12 + path | 0.547 (0.729) | 0.703 (0.891) | 0.640 (0.685) | 0.609 (0.743) | +0.034 [-0.011, +0.080] | 1.6 s |
+| bge-reranker-base | 0.537 (0.690) | 0.703 (0.875) | 0.582 (0.675) | 0.583 (0.718) | +0.008 [-0.055, +0.070] | 4.7 s |
+| bge-reranker-base + path | 0.542 (0.706) | 0.682 (0.875) | 0.567 (0.685) | 0.577 (0.730) | +0.002 [-0.061, +0.064] | 4.8 s |
+| gte-reranker-modernbert-base | 0.690 (0.719) | 0.620 (0.734) | 0.645 (0.667) | 0.661 (0.703) | +0.086 [+0.015, +0.157] | 7.5 s |
+| gte-reranker-modernbert-base + path | 0.625 (0.725) | 0.630 (0.734) | 0.605 (0.642) | 0.619 (0.697) | +0.044 [-0.027, +0.112] | 7.5 s |
+| bge-reranker-v2-m3 | 0.555 (0.671) | 0.760 (0.875) | 0.576 (0.699) | 0.600 (0.718) | +0.025 [-0.036, +0.089] | 16.7 s |
+| bge-reranker-v2-m3 + path | 0.599 (0.721) | 0.760 (0.875) | 0.558 (0.675) | 0.614 (0.733) | +0.039 [-0.028, +0.105] | 16.7 s |
+| mxbai-rerank-xsmall-v1 | 0.569 (0.696) | 0.771 (0.844) | 0.624 (0.707) | 0.625 (0.727) | +0.051 [-0.007, +0.110] | 28.8 s |
+| mxbai-rerank-xsmall-v1 + path | 0.552 (0.729) | 0.792 (0.906) | 0.624 (0.707) | 0.622 (0.754) | +0.047 [-0.009, +0.105] | 28.9 s |
+
+mxbai-rerank-base-v1 did not finish within 90 minutes per run; no result.
+
+The default stays. Only gte's MRR interval excludes zero, with 15 alternatives
+tried and no correction for that; the gain is almost all on `devrag.jsonl`,
+recall drops overall and on both other sets, and it is 9x slower.
+
+"+ path" on MiniLM is free but unproven: 10 queries better, 7 worse, and worse
+on the session set (2 better, 4 worse), whose queries are real. Contextual
+headers embedded at index time are a different change and remain untested.
+A GPU would change the latency column; the quality columns should hold.
+
+### Same model on a Mac's GPU, and blends — 2026-11-29
+
+`gte-reranker-modernbert-base` (f16 GGUF) on `llama-server --rerank` over the
+LAN. Over six queries its logits matched the local model's to about 0.003.
+Texts are sent whole unless "512". "A + B" fuses the two rankings with RRF
+(k=60). Columns as above; latencies are sequential, so "+ MiniLM" pays for both.
+
+| reranker | devrag | join | sessions | ΔMRR | ΔR@5 | p50 |
+|---|---|---|---|---|---|---|
+| gte 512 | 0.690 (0.719) | 0.620 (0.750) | 0.645 (0.667) | +0.086 [+0.017, +0.154] | -0.022 [-0.083, +0.039] | 0.4 s |
+| gte | 0.674 (0.715) | 0.557 (0.734) | 0.664 (0.667) | +0.074 [+0.004, +0.144] | -0.027 [-0.086, +0.033] | 0.5 s |
+| gte + path | 0.647 (0.725) | 0.568 (0.734) | 0.640 (0.653) | +0.055 [-0.014, +0.121] | -0.027 [-0.090, +0.036] | 0.5 s |
+| gte + retrieval rank | 0.608 (0.733) | 0.630 (0.797) | 0.583 (0.680) | +0.028 [-0.042, +0.094] | -0.002 [-0.052, +0.052] | 0.5 s |
+| MiniLM + retrieval rank | 0.565 (0.679) | 0.688 (0.828) | 0.634 (0.680) | +0.037 [-0.023, +0.099] | -0.021 [-0.057, +0.011] | 0.9 s |
+| gte + MiniLM | 0.637 (0.713) | 0.640 (0.797) | 0.672 (0.707) | +0.075 [+0.031, +0.121] | -0.002 [-0.042, +0.038] | 1.3 s |
+| gte, pool 50 | 0.694 (0.752) | 0.547 (0.734) | 0.696 (0.691) | +0.093 [+0.019, +0.165] | -0.001 [-0.070, +0.070] | 1.1 s |
+| **gte + MiniLM, pool 50** | 0.657 (0.790) | 0.640 (0.797) | 0.683 (0.739) | +0.088 [+0.045, +0.134] | +0.045 [-0.011, +0.106] | 2.5 s |
+
+No request errors in any run. gte alone gains MRR but loses R@5 on the join and
+session sets. Fusing it with MiniLM keeps the MRR gain with few losses (MRR 22
+better, 3 worse at pool 50) and R@5 no worse overall. The exception is R@5 on
+the history set, 0.891 to 0.797 (n=16). Best of 8 variants here and 15 above, picked
+on the same queries it is scored on, so expect a smaller gain in use. Run
+sequentially it is 3x slower than the default.
+
+As shipped (`FusedReranker`, both models in parallel) the quality numbers are
+identical and reranking takes p50 / p95 0.84 / 1.10 s at pool 20 and
+1.58 / 2.68 s at pool 50, against 0.84 / 1.08 s for the default.
+
+`repo_boost` on fused scores, with each case's `repo` filter replaced by the
+boost: MRR (R@5), share of results from the preferred repo.
+
+| reranker | boost 0 | 0.15 (default) | 0.3 |
+|---|---|---|---|
+| MiniLM, pool 20 | 0.520 (0.621), 0.76 | 0.555 (0.655), 0.82 | 0.574 (0.670), 0.84 |
+| fused, pool 20 | 0.618 (0.649), 0.79 | 0.634 (0.661), 0.83 | 0.642 (0.683), 0.87 |
+| fused, pool 50 | 0.610 (0.696), 0.82 | 0.628 (0.704), 0.89 | 0.644 (0.719), 0.92 |
+
+It stays a moderate preference, so the default is unchanged.

@@ -63,17 +63,14 @@ def _make_sparse_encoder(config):
 def _get_search_components():
     from devrag.config import load_config
     from devrag.retrieve.hybrid_search import HybridSearch
-    from devrag.retrieve.reranker import Reranker
+    from devrag.retrieve.reranker import build_reranker
     from devrag.stores.qdrant_store import QdrantStore
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
     embedder = _make_embedder(config)
     sparse_encoder = _make_sparse_encoder(config)
     hybrid = HybridSearch(store, embedder, sparse_encoder)
-    reranker = Reranker(
-        model_name=config.retrieval.reranker_model,
-        max_length=config.retrieval.reranker_max_length,
-    ) if config.retrieval.rerank else None
+    reranker = build_reranker(config) if config.retrieval.rerank else None
     return hybrid, reranker, config
 
 

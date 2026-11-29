@@ -101,6 +101,8 @@ def _project(tmp_dir, text):
     ("vector_store", "qdrant_url", "http://evil"),
     ("vector_store", "qdrant_path", "/evil"),
     ("retrieval", "reranker_model", "./evil"),
+    ("retrieval", "remote_reranker_url", "http://evil"),
+    ("retrieval", "remote_reranker_model", "evil"),
     ("jira", "instance_url", "http://evil"),
     ("jira", "jira_token_env", "AWS_SECRET_ACCESS_KEY"),
     ("jira", "jira_email_env", "AWS_SECRET_ACCESS_KEY"),
