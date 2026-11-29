@@ -21,17 +21,18 @@ from devrag.ingest.slack_indexer import SlackIndexer
 from devrag.ingest.slite_indexer import SliteIndexer
 from devrag.ingest.sparse_encoder import BM25SparseEncoder
 from devrag.retrieve.chunk_lookup import get_chunk as _get_chunk
-from devrag.retrieve.freshness import check_freshness, describe_index
+from devrag.retrieve.freshness import check_freshness, describe_index, describe_index
 from devrag.retrieve.hybrid_search import HybridSearch, search_rank_dedupe
 from devrag.retrieve.metrics import log_search
 from devrag.retrieve.query_router import QueryRouter
 from devrag.retrieve.reranker import FusedReranker, Reranker, build_reranker
+from devrag.retrieve.repo_map import build_repo_map
 from devrag.retrieve.symbols import find_symbol as _find_symbol
 from devrag.stores.qdrant_store import QdrantStore
 from devrag.stores.metadata_db import MetadataDB
 from devrag.utils.git import infer_repo
 from devrag.utils.http import resolve_verify
-from devrag.utils.formatters import format_chunk, format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
+from devrag.utils.formatters import format_chunk, format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_repo_map, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
 from devrag.utils.locks import repo_lock
 from devrag.utils.github import GitHubClient
 from devrag.utils.jira_client import JiraClient
@@ -229,6 +230,28 @@ def find_symbol(symbol: str, repo: str = "") -> str:
                            prefer_repo="" if repo else _preferred_repo())
     return format_symbols(symbol, results,
                           freshness=check_freshness(results, _get_metadata_db()))
+
+
+@mcp.tool
+def repo_map(repo: str = "", path: str = "", max_tokens: int = 2000) -> str:
+    """Outline a repo: its directories, and its largest files with their symbols.
+
+    Use this to get your bearings in an unfamiliar repo before searching, or to
+    list what one directory or file defines. Built from the index, so it works
+    without a checkout.
+
+    Args:
+        repo: Repo name (empty = the current repo; if there is none, the reply
+            lists the indexed repos).
+        path: Optional directory or file inside the repo to zoom in on.
+        max_tokens: Approximate size of the reply.
+    """
+    states = _get_metadata_db().get_repo_states()
+    repo = repo or _preferred_repo()
+    return format_repo_map(
+        build_repo_map(_get_vector_store(), repo, path), max_tokens=max_tokens,
+        repos=sorted(states),
+        footer=f"*Index: {repo} {describe_index(states[repo])}*" if repo in states else "")
 
 
 @mcp.tool

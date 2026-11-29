@@ -6,6 +6,7 @@ from devrag.types import DocIndexStats, IndexStats, IssueSyncStats, JiraSyncStat
 
 if TYPE_CHECKING:
     from devrag.retrieve.freshness import Freshness
+    from devrag.retrieve.repo_map import MapFile, MapSymbol, RepoMap
 
 
 def _located(metadata: dict) -> str:
@@ -223,6 +224,104 @@ def format_symbols(symbol: str, results: list[SearchResult], limit: int = 20,
     if freshness and freshness.footer:
         lines.append(freshness.footer)
     return "\n".join(lines)
+
+
+_MAP_MIN_TOKENS = 50
+_MAP_SYMBOLS_PER_FILE = 5
+_MAP_MEMBERS_PER_SYMBOL = 8
+_MAP_SIGNATURE_CHARS = 100
+_MAP_DIRECTORIES = 20
+_MAP_DIRECTORY_SHARE = 0.25
+
+
+def format_repo_map(repo_map: RepoMap, max_tokens: int = 2000, repos: list[str] | None = None,
+                    footer: str = "") -> str:
+    """Render a repo map in about *max_tokens*, dropping whole files to fit."""
+    from devrag.retrieve.repo_map import directory_counts
+    files = repo_map.files
+    if not files:
+        if repo_map.path and repo_map.repo in (repos or []):
+            return f"Nothing indexed under `{repo_map.path}` in repo `{repo_map.repo}`."
+        what = f"Nothing indexed for repo `{repo_map.repo}`." if repo_map.repo else "Name a repo."
+        return f"{what} Indexed repos: {', '.join(repos or []) or 'none'}."
+
+    budget = max(max_tokens, _MAP_MIN_TOKENS) * _CHARS_PER_TOKEN
+    where = f"{repo_map.repo}/{repo_map.path}" if repo_map.path else repo_map.repo
+    head = f"# {where}: {len(files)} files, {sum(f.symbol_count for f in files)} symbols"
+    if len(head) > 100:
+        head = head[:97] + "..."
+    tail = "... {} more files. Narrow with path."
+    room = budget - len(head) - len(tail) - 10 - (len(footer) + 1 if footer else 0)
+
+    lines = [head]
+    if len(files) > 1:
+        dir_room = int(room * _MAP_DIRECTORY_SHARE)
+        for rows in range(_MAP_DIRECTORIES, 0, -1):
+            counts = directory_counts(files, repo_map.path, rows)
+            block = "\n".join(
+                f"- {d + '/' if d else '(root)'} {n} files, {s} symbols" for d, n, s in counts)
+            if len(block) + 1 <= dir_room:
+                lines.append(block)
+                room -= len(block) + 1
+                break
+
+    cap = None if len(files) == 1 else _MAP_SYMBOLS_PER_FILE
+    shown = 0
+    for f in files:
+        block = _format_map_file(f, cap)
+        if len(block) + 1 > room:
+            if len(files) > 1:
+                break
+            block = _fit_lines(block, room)
+        lines.append(block)
+        room -= len(block) + 1
+        shown += 1
+    if shown < len(files):
+        lines.append(tail.format(len(files) - shown))
+    if footer and len("\n".join([*lines, footer])) <= budget:
+        lines.append(footer)
+    return "\n".join(lines)
+
+
+def _format_map_file(f: MapFile, cap: int | None) -> str:
+    lines = [f"{f.path} ({f.symbol_count} symbols)"]
+    symbols = f.symbols
+    if cap and len(symbols) > cap:
+        # Types with the most members first, then public before private.
+        keep = sorted(symbols, key=lambda s: (-len(s.members), s.name.startswith("_"), s.line))
+        symbols = sorted(keep[:cap], key=lambda s: s.line)
+    for s in symbols:
+        lines.append(_map_line(s))
+        if not cap:
+            lines += ["  " + _map_line(m) for m in s.members]
+        elif s.members:
+            names = sorted(dict.fromkeys(m.name for m in s.members), key=lambda n: n.startswith("_"))
+            shown = names[:_MAP_MEMBERS_PER_SYMBOL]
+            if len(names) > len(shown):
+                shown.append(f"+{len(names) - len(shown)}")
+            lines[-1] += f" [{', '.join(shown)}]"
+    if len(symbols) < len(f.symbols):
+        lines.append(f"  ... {len(f.symbols) - len(symbols)} more")
+    return "\n".join(lines)
+
+
+def _map_line(symbol: MapSymbol) -> str:
+    return f"  {symbol.line}: {_cut(symbol.signature, _MAP_SIGNATURE_CHARS)}"
+
+
+def _fit_lines(text: str, room: int) -> str:
+    """Cut *text* at a line boundary, saying how many lines were dropped."""
+    lines = text.split("\n")
+    kept = 0
+    used = len("  ... 99999 more lines")
+    while kept < len(lines) and used + len(lines[kept]) + 1 <= room:
+        used += len(lines[kept]) + 1
+        kept += 1
+    return "\n".join([*lines[:kept], f"  ... {len(lines) - kept} more lines"])
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def format_index_stats(stats: IndexStats) -> str:
