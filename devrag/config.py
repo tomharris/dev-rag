@@ -203,8 +203,10 @@ class DevragConfig:
 
 def _merge_dict_into_dataclass(dc: object, overrides: dict) -> None:
     """Recursively merge a dict of overrides into a dataclass instance."""
+    # Declared fields only: hasattr would also admit keys like `__dict__`.
+    names = {f.name for f in fields(dc)}
     for key, value in overrides.items():
-        if not hasattr(dc, key):
+        if key not in names:
             continue
         current = getattr(dc, key)
         if isinstance(value, dict) and hasattr(current, "__dataclass_fields__"):
@@ -237,8 +239,8 @@ def load_config(
                 data = yaml.safe_load(f) or {}
             # A cloned repo must not be able to redirect result text, which
             # spans every indexed repo, to a host of its choosing.
-            if isinstance(data.get("retrieval"), dict):
-                data["retrieval"].pop("remote_reranker_url", None)
+            user_remote_url = config.retrieval.remote_reranker_url
             _merge_dict_into_dataclass(config, data)
+            config.retrieval.remote_reranker_url = user_remote_url
 
     return config

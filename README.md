@@ -683,7 +683,8 @@ LM Studio has no rerank endpoint. If the server is down, slow or answers with
 anything unexpected, devrag warns and uses the local model alone; after a
 connection failure or timeout it waits 60 seconds before trying again. Text of
 search results is sent to the server, so use one you trust over a private network.
-A project's `.devrag.yaml` can't set the URL.
+A project's `.devrag.yaml` can't set the URL. For an `https` server with a
+private CA, set `SSL_CERT_FILE` (`network.ca_bundle` isn't used here).
 
 ### Corporate proxies (TLS interception)
 

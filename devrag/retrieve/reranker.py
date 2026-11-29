@@ -63,14 +63,14 @@ class Reranker:
 class RemoteReranker:
     """Client for a Jina-style ``/v1/rerank`` endpoint (``llama-server --rerank``)."""
 
-    def __init__(self, url: str, model: str = "", timeout: float = 5.0,
-                 ca_bundle: str | None = None) -> None:
+    def __init__(self, url: str, model: str = "", timeout: float = 5.0) -> None:
         self._model = model
         self._client = httpx.Client(
             base_url=url,
             # A sleeping host never answers the connect, so fail that sooner.
             timeout=httpx.Timeout(timeout, connect=min(1.0, timeout)),
-            verify=resolve_verify(ca_bundle),
+            # Environment CAs only: a project .devrag.yaml can set network.ca_bundle.
+            verify=resolve_verify(),
         )
 
     def rank(self, query: str, documents: list[str]) -> list[tuple[int, float]]:
@@ -145,7 +145,6 @@ def build_reranker(config) -> Reranker | FusedReranker:
         retrieval.remote_reranker_url,
         model=retrieval.remote_reranker_model,
         timeout=retrieval.remote_reranker_timeout,
-        ca_bundle=config.network.ca_bundle,
     ))
 
 

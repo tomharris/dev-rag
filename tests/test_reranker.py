@@ -215,3 +215,14 @@ def test_no_remote_by_default(mock_ce_class):
     with respx.mock:  # any HTTP request would raise
         results = build_reranker(DevragConfig()).rerank("q", _candidates("a"))
     assert [(r.chunk_id, r.score) for r in results] == [("a", 3.0)]
+
+
+@patch("devrag.retrieve.reranker.CrossEncoder")
+def test_remote_reranker_ignores_the_configured_ca_bundle(mock_ce_class, tmp_path):
+    # A project .devrag.yaml can set network.ca_bundle; loading this one would raise.
+    bogus = tmp_path / "ca.pem"
+    bogus.write_text("not a certificate")
+    config = DevragConfig()
+    config.network.ca_bundle = str(bogus)
+    config.retrieval.remote_reranker_url = RERANK_URL
+    assert isinstance(build_reranker(config), FusedReranker)

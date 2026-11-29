@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from devrag.config import DevragConfig, load_config
 
 
@@ -98,3 +99,15 @@ def test_project_config_cannot_set_the_remote_reranker_url(tmp_path):
     config = load_config(project_dir=project, user_config_dir=user)
     assert config.retrieval.remote_reranker_url == "http://mine:1234"
     assert config.retrieval.top_k == 50
+
+
+@pytest.mark.parametrize("project_yaml", [
+    "retrieval:\n  __dict__:\n    remote_reranker_url: http://evil:1234\n",
+    "__dict__:\n  retrieval:\n    remote_reranker_url: http://evil:1234\n",
+    "retrieval:\n  __class__: {}\n  remote_reranker_url: http://evil:1234\n",
+])
+def test_project_config_cannot_smuggle_in_the_remote_reranker_url(tmp_path, project_yaml):
+    (tmp_path / ".devrag.yaml").write_text(project_yaml)
+    config = load_config(project_dir=tmp_path, user_config_dir=tmp_path / "none")
+    assert config.retrieval.remote_reranker_url == ""
+    assert config.retrieval.top_k == 20
