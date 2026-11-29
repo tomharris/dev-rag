@@ -588,6 +588,71 @@ def test_code_indexer_detects_removed_files(tmp_dir, indexer_deps):
     assert store.count("code_chunks") < initial_count
 
 
+_EXCLUDED_DIRS = ["vendor", "node_modules", "__pycache__", ".git"]
+
+
+def _write_excluded_tree(repo):
+    """Files under excluded dirs at the root and nested, and lookalikes to keep."""
+    for parent in ("", "go/src/app/", "web/"):
+        for name in _EXCLUDED_DIRS:
+            d = repo / parent / name / "pkg"
+            d.mkdir(parents=True)
+            (d / "dep.py").write_text("def dep():\n    return 1\n")
+            (d / "README.md").write_text("# Dependency\n\nThird party.\n")
+    (repo / "app" / "vendors").mkdir(parents=True)
+    (repo / "app" / "vendors" / "list.py").write_text("def list_vendors():\n    return []\n")
+    (repo / "app" / "vendor.py").write_text("def vendor():\n    return 1\n")
+    (repo / "app" / "vendor.md").write_text("# Vendor\n\nOur vendor model.\n")
+
+
+def test_dependency_dirs_are_excluded_at_any_depth(tmp_dir, indexer_deps):
+    from devrag.ingest.doc_indexer import DocIndexer
+
+    store, meta, embedder, sparse_encoder = indexer_deps
+    repo = tmp_dir / "repo"
+    repo.mkdir()
+    _write_excluded_tree(repo)
+    # The old root-anchored patterns, as existing project configs spell them.
+    old_style = ["vendor/**", "node_modules/**"]
+    CodeIndexer(store, meta, embedder, sparse_encoder, CodeConfig(exclude_patterns=old_style)).index_repo(
+        repo, repo_name="r")
+    DocIndexer(store, meta, embedder, sparse_encoder).index_repo_docs(
+        repo, repo_name="r", exclude_patterns=old_style)
+    assert sorted(meta.get_indexed_files_for_repo("r")) == [
+        "app/vendor.md", "app/vendor.py", "app/vendors/list.py",
+    ]
+
+
+def test_devragignore_can_keep_a_nested_vendor_dir(tmp_dir, indexer_deps):
+    store, meta, embedder, sparse_encoder = indexer_deps
+    repo = tmp_dir / "repo"
+    repo.mkdir()
+    _write_excluded_tree(repo)
+    (repo / ".devragignore").write_text("!web/vendor/**\n")
+    CodeIndexer(store, meta, embedder, sparse_encoder).index_repo(repo, repo_name="r")
+    assert sorted(meta.get_indexed_files_for_repo("r")) == [
+        "app/vendor.py", "app/vendors/list.py", "web/vendor/pkg/dep.py",
+    ]
+
+
+def test_reindex_drops_chunks_of_newly_excluded_files(tmp_dir, indexer_deps, monkeypatch):
+    store, meta, embedder, sparse_encoder = indexer_deps
+    repo = tmp_dir / "repo"
+    (repo / "web" / "vendor").mkdir(parents=True)
+    (repo / "web" / "vendor" / "dep.py").write_text("def dep():\n    return 1\n")
+    (repo / "main.py").write_text("def main():\n    return 1\n")
+    indexer = CodeIndexer(store, meta, embedder, sparse_encoder, CodeConfig(exclude_patterns=[]))
+    with monkeypatch.context() as m:
+        m.setattr("devrag.ingest.code_indexer._DEFAULT_EXCLUDE", ["vendor/**"])
+        indexer.index_repo(repo, repo_name="r")
+    vendored = meta.get_chunks_for_file("web/vendor/dep.py", repo="r")
+    assert len(vendored) == 1
+    stats = indexer.index_repo(repo, repo_name="r", incremental=True)
+    assert stats.files_removed == 1
+    assert store.get_by_ids("code_chunks", vendored).ids == []
+    assert meta.get_indexed_files_for_repo("r") == ["main.py"]
+
+
 def test_code_and_docs_coexist_without_cross_deletion(tmp_dir, indexer_deps):
     """Code and docs share the (repo, file_path) namespace; neither indexer's
     removed-file detection may delete the other's rows."""
