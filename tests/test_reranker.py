@@ -76,3 +76,18 @@ def test_reranker_clear_error_when_uncached_and_offline(mock_ce_class):
     ]
     with pytest.raises(RuntimeError, match="devrag download-models"):
         Reranker(model_name="cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+
+@patch("devrag.retrieve.reranker.CrossEncoder")
+def test_reranker_refuses_a_directory_shadowing_the_model_name(mock_ce_class, tmp_path, monkeypatch):
+    (tmp_path / "cross-encoder" / "ms-marco-MiniLM-L-6-v2").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError, match="matches a path in the current directory"):
+        Reranker(model_name="cross-encoder/ms-marco-MiniLM-L-6-v2")
+    assert mock_ce_class.call_count == 0
+
+
+@patch("devrag.retrieve.reranker.CrossEncoder")
+def test_reranker_loads_a_model_from_an_absolute_path(mock_ce_class, tmp_path):
+    Reranker(model_name=str(tmp_path))
+    assert mock_ce_class.call_args.args == (str(tmp_path),)

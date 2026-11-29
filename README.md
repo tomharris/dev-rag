@@ -70,7 +70,7 @@ devrag download-models          # fetch/refresh the model bundle
 devrag download-models --force  # re-download even if cached
 ```
 
-Overrides (in `~/.config/devrag/devrag.yaml` or `.devrag.yaml`):
+Overrides (in `~/.config/devrag/devrag.yaml`):
 
 ```yaml
 network:
@@ -182,7 +182,7 @@ devrag index issues owner/repo --since 30d # Custom lookback
 # Jira Cloud tickets (incremental via JQL)
 export JIRA_EMAIL=you@company.com
 export JIRA_TOKEN=your-api-token
-devrag index jira                          # Uses JQL from .devrag.yaml
+devrag index jira                          # Uses jira.jql; instance_url is user config
 devrag index jira --since 180d             # Custom lookback
 
 # Slite pages (incremental, section-aware chunking)
@@ -574,6 +574,12 @@ DevRAG uses YAML configuration with two layers (project overrides user):
 - **User config:** `~/.config/devrag/devrag.yaml`
 - **Project config:** `.devrag.yaml` (commit this to share with your team)
 
+Project config comes with the repo, so it can only set project-level options. These
+are ignored there, with a warning, and must go in user config: everything under
+`embedding`, `sparse_embedding`, `vector_store` and `network`;
+`retrieval.reranker_model`; `jira.instance_url`; `sessions.logs_dir`; and the Jira,
+Slite and Slack `*_env` options. The GitHub `github_token_env` options are allowed.
+
 ```yaml
 embedding:
   model: nomic-embed-text        # Embedding model name
@@ -592,7 +598,7 @@ retrieval:
   final_k: 5                    # Results after reranking (dedup runs on the full pool first)
   max_result_tokens: 0          # Approximate output size; 0 = unlimited
   rerank: true
-  reranker_model: cross-encoder/ms-marco-MiniLM-L-6-v2
+  reranker_model: cross-encoder/ms-marco-MiniLM-L-6-v2  # Hub name, or an absolute path
   reranker_max_length: 512      # Cross-encoder token limit; raise for longer chunks
   max_per_source: 2             # Max results kept per file/PR/issue/etc.
   repo_boost: 0.15              # Soft preference for the cwd repo (fraction of score spread; 0 = off)
