@@ -330,6 +330,25 @@ _RUST_TYPE_WRAPPERS = {
 }
 
 
+def _go_receiver_type(node: Node) -> str | None:
+    """Return the bare type name a Go method is declared on."""
+    receiver = node.child_by_field_name("receiver")
+    if receiver is None:
+        return None
+    params = [c for c in receiver.named_children if c.type == "parameter_declaration"]
+    current = params[0].child_by_field_name("type") if params else None
+    while current is not None:
+        if current.type == "type_identifier":
+            return current.text.decode("utf-8", errors="replace")
+        if current.type == "generic_type":
+            current = current.child_by_field_name("type")
+        elif current.type in ("pointer_type", "parenthesized_type"):
+            current = current.named_children[0] if current.named_children else None
+        else:
+            return None
+    return None
+
+
 def _find_parent_class(node: Node, language: str) -> str | None:
     """Walk up the tree to find an enclosing class, if any."""
     class_types = {
@@ -338,7 +357,6 @@ def _find_parent_class(node: Node, language: str) -> str | None:
         "typescript": {"class_declaration", "class_expression"},
         "tsx": {"class_declaration", "class_expression"},
         "rust": {"impl_item", "trait_item"},
-        "go": set(),
         "vb": {"class_block", "module_block", "structure_block", "interface_block"},
         "csharp": {
             "class_declaration", "struct_declaration",
@@ -346,6 +364,8 @@ def _find_parent_class(node: Node, language: str) -> str | None:
         },
         "ruby": {"class", "module"},
     }
+    if language == "go":
+        return _go_receiver_type(node)
     if language == "ruby":
         name_node = node.child_by_field_name("name")
         if name_node is not None and name_node.type == "scope_resolution":

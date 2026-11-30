@@ -794,6 +794,26 @@ def test_rust_line_and_signature_are_the_declarations_not_the_doc_comments(tmp_d
     assert (scale.metadata["line_start"], scale.metadata["signature"]) == (3, "pub struct Scale(u8);")
 
 
+@pytest.mark.parametrize("receiver", [
+    "s *Server", "s Server", "Server", "*Server", "_ Server", "s *(Server)", "s *Server[T]", "s Server[K, V]",
+])
+def test_go_method_records_its_receiver_type(tmp_dir, receiver):
+    p = tmp_dir / "m.go"
+    p.write_text(f"package p\n\nfunc ({receiver}) Close() error {{\n\treturn nil\n}}\n")
+    close = _one(extract_chunks_from_file(p, max_tokens=512), "Close")
+    assert close.metadata.get("parent_entity") == "Server"
+    assert close.text.startswith("# In class Server\nfunc (")
+
+
+def test_go_function_taking_a_type_has_no_parent(tmp_dir):
+    p = tmp_dir / "m.go"
+    p.write_text("package p\n\ntype Server struct{}\n\nfunc Run(s *Server) {}\n")
+    chunks = extract_chunks_from_file(p, max_tokens=512)
+    assert [(c.metadata["entity_name"], c.metadata.get("parent_entity")) for c in chunks] == [
+        ("Server", None), ("Run", None),
+    ]
+
+
 def test_doc_comment_attached_csharp_class_and_method(tmp_dir):
     p = tmp_dir / "C.cs"
     p.write_text(
