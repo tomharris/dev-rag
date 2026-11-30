@@ -787,6 +787,13 @@ def test_rust_impl_block_is_not_itself_a_chunk(tmp_dir):
     ]
 
 
+def test_rust_line_and_signature_are_the_declarations_not_the_doc_comments(tmp_dir):
+    p = tmp_dir / "m.rs"
+    p.write_text("/// Number of places.\n#[derive(Clone)]\npub struct Scale(u8);\n")
+    scale = _one(extract_chunks_from_file(p, max_tokens=512), "Scale")
+    assert (scale.metadata["line_start"], scale.metadata["signature"]) == (3, "pub struct Scale(u8);")
+
+
 def test_doc_comment_attached_csharp_class_and_method(tmp_dir):
     p = tmp_dir / "C.cs"
     p.write_text(
