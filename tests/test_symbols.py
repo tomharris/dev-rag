@@ -14,6 +14,7 @@ FILES = [
     ("infra", "main.tf", 'resource "aws_s3_bucket" "logs" {\n  bucket = "x"\n}\n'),
     ("shop", "app/report.php", "<?php class Report {}\n"),
     ("rust", "src/pool.rs", "struct Pool;\nimpl Drop for Pool {\n    fn drop(&mut self) {}\n}\nstruct Row;\nimpl Drop for Row {\n    fn drop(&mut self) {}\n}\n"),
+    ("gosvc", "pool.go", "package p\n\nfunc (p *Pool) Flush() {}\n\nfunc (r Row) Flush() {}\n"),
     ("rails", "app/report.rb", "class Admin::Report\n  def build; end\nend\n"),
 ]
 
@@ -58,6 +59,11 @@ def test_qualified_name_selects_the_member_of_that_parent(store, symbol):
 def test_rust_impl_method_is_found_by_its_type(store):
     [found] = find_symbol(store, "Pool::drop")
     assert (found.metadata["file_path"], found.metadata["line_range"]) == ("src/pool.rs", "3-3")
+
+
+def test_go_method_is_found_by_its_receiver_type(store):
+    [found] = find_symbol(store, "Pool.Flush")
+    assert (found.metadata["file_path"], found.metadata["line_range"]) == ("pool.go", "3-3")
 
 
 def test_dotted_terraform_name_is_matched_whole(store):
