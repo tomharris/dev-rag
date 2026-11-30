@@ -814,6 +814,48 @@ def test_go_function_taking_a_type_has_no_parent(tmp_dir):
     ]
 
 
+def test_rust_chunk_text_is_doc_comment_then_declaration_without_attributes(tmp_dir):
+    p = tmp_dir / "m.rs"
+    p.write_text(
+        "/// Number of places.\n#[derive(Clone)]\npub struct Scale(u8);\n\n"
+        "impl Scale {\n    /// The count.\n    #[inline]\n    pub fn get(&self) -> u8 { self.0 }\n}\n"
+    )
+    chunks = extract_chunks_from_file(p, max_tokens=512)
+    assert _one(chunks, "Scale").text == "/// Number of places.\npub struct Scale(u8);"
+    get = _one(chunks, "get")
+    assert get.text == "# In class Scale\n/// The count.\npub fn get(&self) -> u8 { self.0 }"
+    assert get.metadata["line_range"] == "8-8"
+
+
+def test_rust_comment_between_attribute_and_declaration_is_not_in_the_signature(tmp_dir):
+    p = tmp_dir / "m.rs"
+    p.write_text("#[test]\n// flaky on CI\nfn run() {}\n")
+    run = _one(extract_chunks_from_file(p, max_tokens=512), "run")
+    assert (run.metadata["line_start"], run.metadata["signature"]) == (3, "fn run() {}")
+    assert run.text == "// flaky on CI\nfn run() {}"
+
+
+def test_rust_doc_comments_can_be_left_out(tmp_dir):
+    p = tmp_dir / "m.rs"
+    p.write_text("/// Number of places.\npub struct Scale(u8);\n")
+    [scale] = extract_chunks_from_file(p, max_tokens=512, include_doc_comments=False, index_file_headers=False)
+    assert scale.text == "pub struct Scale(u8);"
+
+
+def test_rust_long_doc_comment_keeps_the_lines_nearest_the_declaration(tmp_dir):
+    p = tmp_dir / "m.rs"
+    p.write_text("/// one\n/// two\n/// three\nfn run() {}\n")
+    [run] = extract_chunks_from_file(p, max_tokens=512, doc_comment_max_lines=2, index_file_headers=False)
+    assert run.text == "/// two\n/// three\nfn run() {}"
+
+
+def test_rust_plain_comment_above_a_doc_comment_is_kept_with_it(tmp_dir):
+    p = tmp_dir / "m.rs"
+    p.write_text("fn a() {}\n\n// SAFETY: checked\n/// Runs.\nfn run() {}\n")
+    assert _one(extract_chunks_from_file(p, max_tokens=512), "run").text == (
+        "// SAFETY: checked\n/// Runs.\nfn run() {}")
+
+
 def test_doc_comment_attached_csharp_class_and_method(tmp_dir):
     p = tmp_dir / "C.cs"
     p.write_text(
