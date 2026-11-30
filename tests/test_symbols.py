@@ -13,6 +13,7 @@ FILES = [
     ("web", "src/server.py", "class Server:\n    def close(self):\n        return 2\n\n\ndef connect(port):\n    return port\n"),
     ("infra", "main.tf", 'resource "aws_s3_bucket" "logs" {\n  bucket = "x"\n}\n'),
     ("shop", "app/report.php", "<?php class Report {}\n"),
+    ("rust", "src/pool.rs", "struct Pool;\nimpl Drop for Pool {\n    fn drop(&mut self) {}\n}\nstruct Row;\nimpl Drop for Row {\n    fn drop(&mut self) {}\n}\n"),
     ("rails", "app/report.rb", "class Admin::Report\n  def build; end\nend\n"),
 ]
 
@@ -52,6 +53,11 @@ def test_repo_filter_excludes_other_repos(store):
 @pytest.mark.parametrize("symbol", ["Server.close", "Server::close", "Server#close"])
 def test_qualified_name_selects_the_member_of_that_parent(store, symbol):
     assert _locations(find_symbol(store, symbol)) == [("web", "src/server.py")]
+
+
+def test_rust_impl_method_is_found_by_its_type(store):
+    [found] = find_symbol(store, "Pool::drop")
+    assert (found.metadata["file_path"], found.metadata["line_range"]) == ("src/pool.rs", "3-3")
 
 
 def test_dotted_terraform_name_is_matched_whole(store):

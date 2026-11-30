@@ -756,6 +756,37 @@ def test_doc_comment_attached_rust(tmp_dir):
     ).text
 
 
+@pytest.mark.parametrize("header,parent", [
+    ("impl Client", "Client"),
+    ("impl Clone for Client", "Client"),
+    ("impl<T: Debug> Stack<T>", "Stack"),
+    ("impl crate::net::Client", "Client"),
+    ("impl Iterator for net::Rows<u8>", "Rows"),
+    ("impl<'a> Iterator for &'a mut Rows<'a>", "Rows"),
+    ("impl Handler for dyn Service", "Service"),
+    ("impl Handler for Box<dyn Service>", "Box"),
+    ("impl Handler for u8", "u8"),
+    ("impl Handler for (A, B)", None),
+    ("impl Handler for [u8]", None),
+    ("trait Handler", "Handler"),
+])
+def test_rust_method_records_the_type_it_is_implemented_on(tmp_dir, header, parent):
+    p = tmp_dir / "m.rs"
+    p.write_text(f"{header} {{\n    fn run(&self) {{}}\n}}\n")
+    run = _one(extract_chunks_from_file(p, max_tokens=512), "run")
+    assert run.metadata.get("parent_entity") == parent
+    assert run.text.startswith(f"# In class {parent}\n") == (parent is not None)
+
+
+def test_rust_impl_block_is_not_itself_a_chunk(tmp_dir):
+    p = tmp_dir / "m.rs"
+    p.write_text("struct A;\n\nimpl A {\n    fn run(&self) {}\n}\n\nfn free() {}\n")
+    chunks = extract_chunks_from_file(p, max_tokens=512)
+    assert [(c.metadata["entity_name"], c.metadata.get("parent_entity")) for c in chunks] == [
+        ("A", None), ("run", "A"), ("free", None),
+    ]
+
+
 def test_doc_comment_attached_csharp_class_and_method(tmp_dir):
     p = tmp_dir / "C.cs"
     p.write_text(

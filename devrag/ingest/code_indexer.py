@@ -305,6 +305,31 @@ def _get_entity_type(node: Node) -> str:
     return t
 
 
+def _rust_impl_type(node: Node) -> str | None:
+    """Return the bare type name an ``impl`` block is for.
+
+    ``impl_item`` has no ``name`` field, so this unwraps its ``type``:
+    ``impl Clone for net::Stack<T>`` gives ``Stack``. Tuples and slices have no
+    name.
+    """
+    current = node.child_by_field_name("type")
+    while current is not None:
+        if current.type in ("type_identifier", "primitive_type"):
+            return current.text.decode("utf-8", errors="replace")
+        field = _RUST_TYPE_WRAPPERS.get(current.type)
+        current = current.child_by_field_name(field) if field else None
+    return None
+
+
+# Type node -> the field holding the type it wraps.
+_RUST_TYPE_WRAPPERS = {
+    "generic_type": "type",
+    "reference_type": "type",
+    "scoped_type_identifier": "name",
+    "dynamic_type": "trait",
+}
+
+
 def _find_parent_class(node: Node, language: str) -> str | None:
     """Walk up the tree to find an enclosing class, if any."""
     class_types = {
@@ -330,6 +355,8 @@ def _find_parent_class(node: Node, language: str) -> str | None:
     enclosing = class_types.get(language, set())
     parent = node.parent
     while parent is not None:
+        if parent.type == "impl_item":
+            return _rust_impl_type(parent)
         if parent.type in enclosing:
             return _get_entity_name(parent, language)
         parent = parent.parent
