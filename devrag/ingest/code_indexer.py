@@ -383,24 +383,47 @@ def _find_parent_class(node: Node, language: str) -> str | None:
     return None
 
 
+def _leading_trivia(node: Node) -> list[Node]:
+    """Return the attributes and comments an entity node starts with.
+
+    Rust's grammar puts doc comments and attributes inside the item, under an
+    ``attributes`` child.
+    """
+    children = node.children
+    if not children or children[0].type != "attributes":
+        return []
+    end = 1
+    while end < len(children) and (
+        children[end].type == "attributes" or _is_comment_node(children[end].type)
+    ):
+        end += 1
+    return children[:end]
+
+
+def _declaration_start(node: Node) -> Node:
+    """Return the node where the declaration itself begins."""
+    trivia = _leading_trivia(node)
+    return node.children[len(trivia)] if 0 < len(trivia) < len(node.children) else node
+
+
 def _node_to_text(node: Node, source: bytes) -> str:
-    """Extract the source text for a node."""
-    return source[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+    """Extract the source text for a node, from its declaration on."""
+    start = _declaration_start(node).start_byte
+    return source[start:node.end_byte].decode("utf-8", errors="replace")
 
 
 def _get_signature(node: Node, source_bytes: bytes) -> str:
     """Return the first line of an entity node as its signature."""
-    text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
-    return text.split("\n")[0].strip()
+    return _node_to_text(node, source_bytes).split("\n")[0].strip()
 
 
 def _is_comment_node(node_type: str) -> bool:
     """True for any grammar's comment node.
 
     Probed across every grammar in LANGUAGE_EXTENSIONS, this covers `comment`,
-    `line_comment`, `block_comment`, `doc_comment` and `multiline_comment` while
-    excluding `comment_content` (a *child* of Lua's `comment`) and
-    `outer_doc_comment_marker` (a child of Rust's `doc_comment`). Deliberately a
+    `line_comment`, `block_comment`, `line_outer_doc_comment` and `multiline_comment`
+    while excluding `comment_content` (a *child* of Lua's `comment`) and
+    `inner_doc_comment_marker` (a child of Rust's `line_comment`). Deliberately a
     rule rather than a fifth per-language dict to maintain.
     """
     return node_type == "comment" or node_type.endswith("_comment")
@@ -514,14 +537,18 @@ def _leading_doc_comment(
         current = prev
         anchor_row = prev.start_point[0]
 
+    blocks.reverse()
+    for trivia in _leading_trivia(node):
+        inner = trivia.children if trivia.type == "attributes" else [trivia]
+        blocks.extend(c for c in inner if _is_comment_node(c.type))
     if not blocks:
         return None
-    blocks.reverse()
     # Trim from the front: the lines nearest the declaration describe it.
-    while len(blocks) > 1 and blocks[-1].end_point[0] - blocks[0].start_point[0] + 1 > max_lines:
+    # Rust's `doc_comment` span includes its trailing newline.
+    last_row = blocks[-1].end_point[0] - (blocks[-1].end_point[1] == 0)
+    while len(blocks) > 1 and last_row - blocks[0].start_point[0] + 1 > max_lines:
         blocks.pop(0)
     text = source[blocks[0].start_byte:blocks[-1].end_byte].decode("utf-8", errors="replace")
-    # Rust's `doc_comment` span includes its trailing newline.
     return text.rstrip() or None
 
 
@@ -674,7 +701,7 @@ def extract_chunks_from_file(
         entity_type = _get_entity_type(node)
         parent_class = _find_parent_class(node, language)
 
-        line_start = node.start_point[0] + 1  # 1-based
+        line_start = _declaration_start(node).start_point[0] + 1  # 1-based
         line_end = node.end_point[0] + 1
 
         raw_text = _node_to_text(node, source)
@@ -750,9 +777,8 @@ def _file_header_chunk(
         text_bytes = source[child.start_byte:child.end_byte]
         if not text_bytes.strip():
             continue
-        # A bare leading `string` is Python's module docstring (a direct `module`
-        # child in this grammar, not wrapped in an expression_statement).
-        if _is_comment_node(child.type) or child.type == "string":
+        # Python's module docstring is a `string` in grammars before 1.28.
+        if _is_comment_node(child.type) or child.type in ("docstring", "string"):
             blocks.append(child)
             continue
         break
