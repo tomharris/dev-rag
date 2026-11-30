@@ -100,6 +100,8 @@ devrag search "query" --scope docs         # Documents only
 devrag search "query" --scope sessions     # Claude Code session logs only
 devrag search "query" --top-k 10           # More results
 devrag symbol Client.connect               # Where a symbol is defined (exact name)
+devrag map                                 # Outline of the current repo (or --repo NAME)
+devrag map src/net                         # Zoom in on a directory or file
 devrag search "query" --max-tokens 1000    # Cap output; lower results become snippets
 devrag chunk 1a2b3c4d5e6f7a8b              # One result in full, by its id
 

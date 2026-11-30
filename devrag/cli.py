@@ -179,6 +179,29 @@ def symbol(
     typer.echo(format_symbols(name, results, freshness=check_freshness(results, meta)))
 
 
+@app.command("map")
+def repo_map(
+    path: str = typer.Argument("", help="Directory or file inside the repo"),
+    repo: str = typer.Option("", help="Repo name (default: the current directory's repo)"),
+    max_tokens: int = typer.Option(2000, "--max-tokens", help="Approximate output size"),
+):
+    """Outline a repo: directories, and the largest files with their symbols."""
+    from devrag.config import load_config
+    from devrag.retrieve.freshness import describe_index
+    from devrag.retrieve.repo_map import build_repo_map
+    from devrag.stores.metadata_db import MetadataDB
+    from devrag.stores.qdrant_store import QdrantStore
+    from devrag.utils.formatters import format_repo_map
+    from devrag.utils.git import infer_repo
+    store = QdrantStore.from_config(load_config(project_dir=Path.cwd()))
+    meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
+    states = meta.get_repo_states()
+    repo = repo or infer_repo(Path.cwd(), meta.get_all_repos())
+    typer.echo(format_repo_map(
+        build_repo_map(store, repo, path), max_tokens=max_tokens, repos=sorted(states),
+        footer=f"*Index: {repo} {describe_index(states[repo])}*" if repo in states else ""))
+
+
 @app.command()
 def chunk(
     chunk_id: str = typer.Argument(..., help="Chunk id, as shown in search results"),

@@ -5,12 +5,16 @@ import re
 from devrag.types import SearchResult
 
 # These entries carry a filename, not a symbol, in `entity_name`.
-_NON_SYMBOL_TYPES = frozenset({"file", "module_doc"})
+NON_SYMBOL_TYPES = frozenset({"file", "module_doc"})
 _FETCH_LIMIT = 10_000
 _QUALIFIED = re.compile(r"^(?P<parent>.+?)(?:\.|::|#)(?P<name>[^.:#]+)$")
 _TEST_PATH = re.compile(
     r"(^|/)(tests?|specs?|__tests__)/|(^|/)test_[^/]*$|[._](test|spec)\.[^/]+$"
 )
+
+
+def is_test_path(path: str) -> bool:
+    return bool(_TEST_PATH.search(path))
 
 
 def find_symbol(store, symbol: str, repo: str = "", prefer_repo: str = "") -> list[SearchResult]:
@@ -30,7 +34,7 @@ def find_symbol(store, symbol: str, repo: str = "", prefer_repo: str = "") -> li
         parent = re.split(r"\.|::|#", qualified["parent"])[-1]
         results = _lookup(store, {"entity_name": qualified["name"], "parent_entity": parent}, repo)
     return sorted(results, key=lambda r: (
-        bool(_TEST_PATH.search(r.metadata["file_path"])),
+        is_test_path(r.metadata["file_path"]),
         r.metadata.get("repo", "") != prefer_repo,
         r.metadata.get("repo", ""),
         r.metadata["file_path"],
@@ -45,5 +49,5 @@ def _lookup(store, where: dict, repo: str) -> list[SearchResult]:
     return [
         SearchResult(chunk_id=i, text=text, score=0.0, metadata=meta)
         for i, text, meta in zip(found.ids, found.documents, found.metadatas)
-        if meta.get("entity_type") not in _NON_SYMBOL_TYPES
+        if meta.get("entity_type") not in NON_SYMBOL_TYPES
     ]

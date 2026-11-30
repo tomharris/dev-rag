@@ -143,13 +143,15 @@ class QdrantStore:
             distances.append(point.score)
         return QueryResult(ids=ids, documents=documents, metadatas=metadatas, distances=distances)
 
-    def fetch_by_filter(self, collection: str, where: dict, limit: int = 10) -> QueryResult:
+    def fetch_by_filter(self, collection: str, where: dict, limit: int = 10,
+                        fields: list[str] | None = None) -> QueryResult:
         """Return up to *limit* points matching *where*, with no vector query.
 
         A metadata-only lookup ("which chunks belong to this file?"), used by
         related-chunk expansion. Scores are 0.0 — there is no query to score
         against; the caller assigns relevance. Hot filter fields carry payload
-        indexes, so this is a lookup rather than a scan.
+        indexes, so this is a lookup rather than a scan. *fields* limits the
+        payload returned; the text is left out unless it names ``_document``.
         """
         if not where or not self._client.collection_exists(collection):
             return QueryResult(ids=[], documents=[], metadatas=[], distances=[])
@@ -157,7 +159,7 @@ class QdrantStore:
             collection_name=collection,
             scroll_filter=self._build_filter(where),
             limit=limit,
-            with_payload=True,
+            with_payload=fields or True,
             with_vectors=False,
         )
         ids, documents, metadatas = [], [], []
