@@ -515,6 +515,8 @@ The repo includes Claude Code skills in `.claude/skills/`:
 
 The `rag-first` skill fires automatically when Claude detects a codebase question — no slash command needed.
 
+To use them in every project, run `scripts/install-claude.sh`. It symlinks the skills and commands into `~/.claude` and registers the `rag_first_nudge.py` `UserPromptSubmit` hook in `~/.claude/settings.json`. It is safe to re-run. Real files already at those paths are moved to `~/.claude/backups/`, and the previous settings file is kept as `settings.json.bak`.
+
 RAG search is guidance, not enforcement — see the Search Strategy section of `CLAUDE.md` for when DevRAG beats keyword search and when Grep is the right tool.
 
 ## Architecture
