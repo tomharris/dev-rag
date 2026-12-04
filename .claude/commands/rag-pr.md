@@ -1,5 +1,5 @@
 ---
-description: Search PR history for why code changed
+description: Use when asking why code changed or was written a certain way - searches PR descriptions, diffs and review comments via DevRAG, which git log and grep cannot reach.
 model: haiku
 allowed-tools: mcp__devrag__search
 ---

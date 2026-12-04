@@ -1,5 +1,5 @@
 ---
-description: Search codebase knowledge (code, PRs, docs) using DevRAG
+description: Use for a semantic search of code, PR history, issues, Jira, Slite, Slack, docs and past sessions via DevRAG - how something works, where a concept lives, how components connect. Prefer over Grep/Bash grep unless looking up a known literal string.
 model: haiku
 allowed-tools: mcp__devrag__search
 ---
