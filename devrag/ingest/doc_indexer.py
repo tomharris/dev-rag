@@ -15,6 +15,9 @@ DOC_EXTENSIONS: dict[str, str] = {
 }
 
 
+_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+
+
 def split_markdown(text: str) -> list[dict]:
     lines = text.split("\n")
     sections: list[dict] = []
@@ -28,8 +31,21 @@ def split_markdown(text: str) -> list[dict]:
             path = " > ".join(heading_stack) if heading_stack else "Document"
             sections.append({"section_path": path, "content": content, "level": current_level})
 
+    # A `# comment` inside a fenced code block (shell, Python, YAML) is not a
+    # heading. Splitting on it cut code samples in half and filed the second
+    # half under a bogus section named after the comment.
+    fence: str | None = None
     for line in lines:
-        heading_match = re.match(r"^(#{1,4})\s+(.+)$", line)
+        fence_match = _FENCE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not line.strip()[len(marker):].strip():
+                fence = None
+            current_content.append(line)
+            continue
+        heading_match = None if fence else re.match(r"^(#{1,4})\s+(.+)$", line)
         if heading_match:
             flush_section()
             level = len(heading_match.group(1))

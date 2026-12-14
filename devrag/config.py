@@ -16,6 +16,9 @@ class EmbeddingConfig:
     ollama_url: str = "http://localhost:11434"
     batch_size: int = 64
     max_tokens: int = 8192
+    # Prefix documents/queries the way the model was trained (nomic-embed-text:
+    # "search_document: " / "search_query: "). Changing it requires `reindex --all`.
+    task_prefixes: bool = True
 
 
 @dataclass
@@ -26,6 +29,9 @@ class SparseEmbeddingConfig:
     # FastEmbed defaults to a volatile temp dir that is wiped on reboot, so we
     # pin a persistent one (also the extraction target for `download-models`).
     cache_dir: str = ""
+    # Add the words inside snake_case/camelCase identifiers to the BM25 text, so
+    # "extract chunks" matches `extract_chunks_from_file`. Requires `reindex --all`.
+    split_identifiers: bool = True
 
 
 @dataclass
@@ -53,6 +59,9 @@ class RetrievalConfig:
     rrf_k: int = 60
     max_per_source: int = 2
     repo_boost: float = 0.15  # moderate preference for the cwd repo; fraction of score spread (0 = off)
+    # Demote test files (tests/, test_*.py, *.spec.ts, …) by this fraction of the
+    # score spread, unless the query mentions tests. 0 = off.
+    test_penalty: float = 0.1
     # Record every search into the local `query_metrics` table (timings, routed
     # collections, intent label). Local-only; feeds `devrag eval` triage.
     log_queries: bool = True
@@ -93,6 +102,13 @@ class CodeConfig:
     # Set false in repos with a per-file license header, which would otherwise
     # add a near-duplicate chunk per file.
     index_file_headers: bool = True
+    # Emit `module_body` chunks for top-level statements outside every entity
+    # (module constants, script commands, `const f = () => …`), whose bound
+    # names `find_symbol` can then find. Requires a re-index.
+    index_module_body: bool = True
+    # Embed each code chunk with a "language file repo/path | entity" line ahead
+    # of its code (the stored text is unchanged). Requires a re-index.
+    embed_context: bool = True
     exclude_patterns: list[str] = field(default_factory=lambda: [
         "*.min.js",
         "**/vendor/**",
@@ -211,13 +227,13 @@ class DevragConfig:
 PROJECT_FIELDS: dict[str, frozenset[str]] = {
     "retrieval": frozenset({
         "top_k", "final_k", "max_result_tokens", "rerank", "reranker_max_length", "rrf_k",
-        "max_per_source", "repo_boost", "log_queries", "expand_related", "expand_top_n",
+        "max_per_source", "repo_boost", "test_penalty", "log_queries", "expand_related", "expand_top_n",
         "expand_per_anchor", "expand_max_total", "expand_max_results",
     }),
     "code": frozenset({
         "chunk_max_tokens", "max_file_bytes", "respect_gitignore", "index_docs",
         "include_doc_comments", "doc_comment_max_lines", "index_file_headers",
-        "exclude_patterns",
+        "index_module_body", "embed_context", "exclude_patterns",
     }),
     "prs": frozenset({"github_token_env", "backfill_days", "include_draft", "chunk_max_tokens"}),
     "issues": frozenset({

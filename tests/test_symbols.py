@@ -126,3 +126,25 @@ def test_mcp_tool_returns_the_definition_for_the_requested_repo(store):
         importlib.reload(mod)
     assert "web/src/server.py:6-7" in out
     assert "api/" not in out
+
+
+def test_module_constant_is_found_at_its_own_line(vector_store, tmp_dir):
+    """Top-level bindings live in module_body chunks, listed in `symbols`."""
+    src = tmp_dir / "router.py"
+    src.write_text(
+        "import re\n\n"
+        'CODE_COLLECTIONS = ["code_chunks"]\n'
+        'PR_COLLECTIONS = ["pr_diffs", "pr_discussions"]\n'
+        "UNROUTED_COLLECTIONS = CODE_COLLECTIONS\n\n"
+        "def route(q):\n    return UNROUTED_COLLECTIONS\n"
+    )
+    chunks = extract_chunks_from_file(src, repo_name="devrag", stored_path="router.py")
+    vector_store.upsert(
+        "code_chunks", [c.id for c in chunks], [[0.1] * 768] * len(chunks),
+        [c.text for c in chunks], [c.metadata for c in chunks],
+    )
+    [found] = find_symbol(vector_store, "UNROUTED_COLLECTIONS")
+    assert found.metadata["entity_type"] == "module_body"
+    assert found.metadata["line_start"] == 5
+    assert find_symbol(vector_store, "route")[0].metadata["entity_name"] == "route"
+    assert find_symbol(vector_store, "UNROUTED_COLLECTIONS", repo="other") == []

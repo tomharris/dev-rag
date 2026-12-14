@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import re
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from devrag.retrieve.expansion import expand_related, interleave_after_anchors
 from devrag.retrieve.query_router import QueryRouter
+from devrag.retrieve.symbols import is_test_path
 from devrag.types import SearchResult
 
 
@@ -58,15 +60,49 @@ def apply_repo_preference(
       - Otherwise rank by ``score + bonus`` for in-repo results, descending (stable).
       - Never add or drop results — same set in, same set out, only reordered.
     """
-    if not boost or not prefer_repo or not results:
+    return apply_ranking_adjustments(results, prefer_repo, boost)
+
+
+# A query that mentions tests wants them; otherwise test files are context at
+# best. In the quality check they held ~19% of top-5 slots and ranked first for
+# 4 of 30 implementation questions, above the code they test.
+_MENTIONS_TESTS = re.compile(
+    r"\b(tests?|testing|tested|specs?|pytest|rspec|jest|fixtures?|mock(?:s|ed|ing)?|conftest)\b",
+    re.IGNORECASE,
+)
+
+
+def apply_ranking_adjustments(
+    results: list[SearchResult], prefer_repo: str, repo_boost: float,
+    test_penalty: float = 0.0, query: str = "",
+) -> list[SearchResult]:
+    """Reorder by score plus the active-repo bonus minus the test-file penalty.
+
+    Both are fractions of the score spread (see ``apply_repo_preference``), so
+    they compose in one sort rather than the second undoing the first. The test
+    penalty applies to results whose ``file_path`` is a test file
+    (``symbols.is_test_path``) unless *query* mentions tests. Reorders only.
+    """
+    use_boost = bool(repo_boost and prefer_repo)
+    demote = bool(test_penalty) and not _MENTIONS_TESTS.search(query or "")
+    if not results or not (use_boost or demote):
         return results
     scores = [r.score for r in results]
-    bonus = boost * ((max(scores) - min(scores)) or 1.0)
-    return sorted(
-        results,
-        key=lambda r: r.score + (bonus if r.metadata.get("repo") == prefer_repo else 0.0),
-        reverse=True,
-    )
+    spread = (max(scores) - min(scores)) or 1.0
+    bonus = repo_boost * spread
+    penalty = test_penalty * spread
+
+    def key(r: SearchResult) -> float:
+        adjusted = r.score
+        if use_boost and r.metadata.get("repo") == prefer_repo:
+            adjusted += bonus
+        if demote and is_test_path(r.metadata.get("file_path") or ""):
+            adjusted -= penalty
+        return adjusted
+
+    return sorted(results, key=key, reverse=True)
+
+
 
 
 # Filters that name one specific source. Expansion crosses collections by
@@ -162,7 +198,8 @@ def search_rank_dedupe(hybrid, reranker, query, collections, where, config, fina
         ranked = candidates
     if timings is not None:
         timings["rerank_ms"] = (time.perf_counter() - rerank_started) * 1000
-    ranked = apply_repo_preference(ranked, prefer_repo, config.retrieval.repo_boost)
+    ranked = apply_ranking_adjustments(ranked, prefer_repo, config.retrieval.repo_boost,
+                                       config.retrieval.test_penalty, query)
     # Re-seat expanded chunks under their anchors *after* ranking: the reranker
     # scores them on merit, but context must not outrank what pulled it in.
     ranked = interleave_after_anchors(
