@@ -212,3 +212,28 @@ def test_failed_file_is_retried_not_skipped(tmp_dir, repo_doc_deps):
     assert s2.files_indexed == 1
     assert s2.files_skipped == 0
     assert meta.get_chunks_for_file("FLAKY.md", repo="myrepo")
+
+
+def test_split_markdown_ignores_hash_comments_inside_code_fences():
+    text = (
+        "# Setup\n"
+        "Install it:\n"
+        "```bash\n"
+        "# install dependencies\n"
+        "uv sync\n"
+        "```\n"
+        "~~~yaml\n"
+        "# retrieval settings\n"
+        "top_k: 20\n"
+        "~~~\n"
+        "## Usage\n"
+        "Run it.\n"
+    )
+    sections = split_markdown(text)
+    assert [s["section_path"] for s in sections] == ["Setup", "Setup > Usage"]
+    assert "uv sync" in sections[0]["content"] and "top_k: 20" in sections[0]["content"]
+
+
+def test_split_markdown_unclosed_fence_swallows_rest():
+    sections = split_markdown("# A\n```\n# not a heading\n")
+    assert [s["section_path"] for s in sections] == ["A"]

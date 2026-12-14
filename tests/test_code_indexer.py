@@ -1215,3 +1215,234 @@ def test_ruby_magic_comments_are_stripped_from_a_real_header(tmp_dir):
     doc = "# Carries subscription operations over Action Cable."
     chunks = _ruby_chunks(tmp_dir, f"# typed: strict\n\n{doc}\nmodule Admin\n  class Report; end\nend\n")
     assert [c.text for c in chunks if c.metadata["entity_type"] == "module_doc"] == [doc]
+
+
+# ---------------------------------------------------------------------------
+# Long files, shell functions and module-level statements
+# ---------------------------------------------------------------------------
+
+def test_long_whole_file_is_windowed_not_truncated(tmp_dir):
+    """A file with no entity rules was cut at max_tokens * 4 chars: a 500-line
+    script was indexed from its first ~40 lines."""
+    path = tmp_dir / "settings.yaml"
+    path.write_text("".join(f"key_{i}: value number {i}\n" for i in range(400)))
+    chunks = extract_chunks_from_file(path, max_tokens=64)
+    assert len(chunks) > 1
+    assert all(c.metadata["entity_type"] == "file" for c in chunks)
+    assert chunks[0].metadata["line_start"] == 1
+    # Consecutive windows overlap and advance; later lines are indexed.
+    starts = [c.metadata["line_start"] for c in chunks]
+    assert starts == sorted(starts) and len(set(starts)) == len(starts)
+    assert any("key_100:" in c.text for c in chunks)
+    assert len({c.id for c in chunks}) == len(chunks)
+
+
+def test_long_whole_file_first_window_keeps_old_chunk_id(tmp_dir):
+    path = tmp_dir / "short.yaml"
+    path.write_text("a: 1\nb: 2\n")
+    (short,) = extract_chunks_from_file(path, max_tokens=64)
+    path.write_text("".join(f"key_{i}: value number {i}\n" for i in range(400)))
+    long_chunks = extract_chunks_from_file(path, max_tokens=64)
+    assert long_chunks[0].id == short.id
+
+
+def test_whole_file_windows_are_capped(tmp_dir):
+    path = tmp_dir / "fixture.json"
+    path.write_text("[\n" + "".join(f'  {{"id": {i}, "name": "row {i}"}},\n' for i in range(5000)) + "]\n")
+    chunks = extract_chunks_from_file(path, max_tokens=64)
+    assert len(chunks) == code_indexer_mod.MAX_FILE_WINDOWS
+    assert chunks[-1].text.endswith("# ... (truncated)")
+
+
+def test_bash_functions_are_chunked_and_top_level_code_kept(tmp_dir):
+    path = tmp_dir / "listener.sh"
+    path.write_text(
+        "#!/usr/bin/env bash\n"
+        "# Listens for approval requests and forwards them.\n"
+        "set -euo pipefail\n"
+        'POLL_INTERVAL="${POLL_INTERVAL:-30}"\n'
+        'export APPROVAL_QUEUE="approvals"\n'
+        "\n"
+        "handle_request() {\n"
+        '  local id="$1"\n'
+        '  echo "handling $id"\n'
+        "}\n"
+        "\n"
+        "function forward_request {\n"
+        '  curl -s -X POST "$TARGET" -d "$1"\n'
+        "}\n"
+        "\n"
+        "while true; do\n"
+        '  for id in $(fetch_ids "$APPROVAL_QUEUE"); do handle_request "$id"; done\n'
+        '  sleep "$POLL_INTERVAL"\n'
+        "done\n"
+    )
+    chunks = extract_chunks_from_file(path, max_tokens=512)
+    names = {c.metadata["entity_name"] for c in chunks if c.metadata["entity_type"] == "function_definition"}
+    assert names == {"handle_request", "forward_request"}
+    body = [c for c in chunks if c.metadata["entity_type"] == "module_body"]
+    assert body, [c.metadata for c in chunks]
+    assert any("while true" in c.text for c in body)
+    assert "POLL_INTERVAL" in {s for c in body for s in c.metadata.get("symbols", [])}
+    assert "APPROVAL_QUEUE" in {s for c in body for s in c.metadata.get("symbols", [])}
+    # Function bodies are not repeated in module_body chunks.
+    assert not any('echo "handling' in c.text for c in body)
+
+
+def test_python_module_constants_get_a_module_body_chunk(tmp_dir):
+    """query_router.py's routing tables (lines 1-132) were in no chunk, so
+    find_symbol("UNROUTED_COLLECTIONS") found nothing."""
+    path = tmp_dir / "router.py"
+    path.write_text(
+        '"""Routes queries to collections."""\n'
+        "import re\n"
+        "\n"
+        'CODE_COLLECTIONS = ["code_chunks"]\n'
+        'PR_COLLECTIONS = ["pr_diffs", "pr_discussions"]\n'
+        "# Searched when no intent rule matches.\n"
+        "UNROUTED_COLLECTIONS = CODE_COLLECTIONS\n"
+        "A, B = 1, 2\n"
+        "\n"
+        "# Doc comment for route.\n"
+        "def route(q):\n"
+        "    return UNROUTED_COLLECTIONS\n"
+        "\n"
+        "class Router:\n"
+        "    def go(self):\n"
+        "        pass\n"
+    )
+    chunks = extract_chunks_from_file(path, max_tokens=512)
+    (body,) = [c for c in chunks if c.metadata["entity_type"] == "module_body"]
+    assert body.metadata["symbols"] == [
+        "CODE_COLLECTIONS", "PR_COLLECTIONS", "UNROUTED_COLLECTIONS", "A", "B"]
+    assert body.metadata["symbol_lines"] == [4, 5, 7, 8, 8]
+    assert body.metadata["line_start"] == 4
+    assert "import re" not in body.text  # imports are skipped
+    assert "Routes queries" not in body.text  # docstring belongs to module_doc
+    assert "Doc comment for route" not in body.text  # trailing comment is route's doc
+    assert "def route" not in body.text and "class Router" not in body.text
+
+
+def test_tiny_module_body_runs_are_skipped(tmp_dir):
+    path = tmp_dir / "mod.py"
+    path.write_text("import logging\nlogger = logging.getLogger(__name__)\n\ndef f():\n    pass\n")
+    chunks = extract_chunks_from_file(path, max_tokens=512)
+    assert not [c for c in chunks if c.metadata["entity_type"] == "module_body"]
+
+
+def test_module_body_can_be_disabled(tmp_dir):
+    path = tmp_dir / "consts.py"
+    path.write_text("".join(f"CONSTANT_NUMBER_{i} = {i}\n" for i in range(10)) + "def f():\n    pass\n")
+    on = extract_chunks_from_file(path, max_tokens=512)
+    off = extract_chunks_from_file(path, max_tokens=512, index_module_body=False)
+    assert any(c.metadata["entity_type"] == "module_body" for c in on)
+    assert not any(c.metadata["entity_type"] == "module_body" for c in off)
+
+
+def test_typescript_const_arrow_function_is_indexed(tmp_dir):
+    """`export const handler = async () => {…}` matched no entity rule (an arrow
+    function has no name), so it was indexed nowhere."""
+    path = tmp_dir / "handler.ts"
+    path.write_text(
+        "import { db } from './db';\n"
+        "\n"
+        "export const handler = async (event: Event): Promise<Result> => {\n"
+        "  const rows = await db.query('select * from approvals where id = $1', [event.id]);\n"
+        "  return { status: 200, rows };\n"
+        "};\n"
+        "\n"
+        "export enum Status { Pending, Approved }\n"
+        "\n"
+        "export class Service {\n"
+        "  run(): void {}\n"
+        "}\n"
+    )
+    chunks = extract_chunks_from_file(path, max_tokens=512)
+    body = [c for c in chunks if c.metadata["entity_type"] == "module_body"]
+    symbols = {s for c in body for s in c.metadata.get("symbols", [])}
+    assert {"handler", "Status"} <= symbols
+    assert not any("class Service" in c.text for c in body)
+
+
+def test_rust_impl_block_is_not_repeated_as_module_body(tmp_dir):
+    path = tmp_dir / "lib.rs"
+    path.write_text(
+        "pub const MAX_RETRIES: u32 = 5;\n"
+        "pub static GREETING: &str = \"hello from the venue fake server\";\n"
+        "\n"
+        "pub struct Venue { id: u32 }\n"
+        "\n"
+        "impl Venue {\n"
+        "    pub fn new(id: u32) -> Self { Venue { id } }\n"
+        "    pub fn id(&self) -> u32 { self.id }\n"
+        "}\n"
+    )
+    chunks = extract_chunks_from_file(path, max_tokens=512)
+    body = [c for c in chunks if c.metadata["entity_type"] == "module_body"]
+    assert {s for c in body for s in c.metadata.get("symbols", [])} == {"MAX_RETRIES", "GREETING"}
+    assert not any("impl Venue" in c.text for c in body)
+
+
+def test_go_const_block_symbols(tmp_dir):
+    path = tmp_dir / "config.go"
+    path.write_text(
+        "package config\n"
+        "\n"
+        "const (\n"
+        "\tDefaultTimeout = 30\n"
+        "\tDefaultRetries = 5 // number of attempts before giving up\n"
+        ")\n"
+        "\n"
+        "func Load() {}\n"
+    )
+    chunks = extract_chunks_from_file(path, max_tokens=512)
+    body = [c for c in chunks if c.metadata["entity_type"] == "module_body"]
+    assert {s for c in body for s in c.metadata.get("symbols", [])} == {"DefaultTimeout", "DefaultRetries"}
+
+
+def test_rust_inner_doc_is_not_attached_to_following_item(tmp_dir):
+    path = tmp_dir / "lib.rs"
+    path.write_text(
+        "//! Fake venue server used in integration tests.\n"
+        "//! Serves canned responses.\n"
+        "mod handlers;\n"
+        "\n"
+        "/// Starts the server.\n"
+        "pub fn start() {}\n"
+    )
+    chunks = extract_chunks_from_file(path, max_tokens=512)
+    by_name = {c.metadata["entity_name"]: c for c in chunks}
+    assert "Fake venue server" not in by_name["handlers"].text
+    assert "/// Starts the server." in by_name["start"].text
+
+
+def test_contextual_text_names_repo_path_and_entity():
+    from devrag.ingest.code_indexer import contextual_text
+    meta = {"file_path": "devrag/retrieve/query_router.py", "repo": "dev-rag", "language": "python",
+            "entity_name": "route", "entity_type": "function_definition", "parent_entity": "QueryRouter"}
+    out = contextual_text("def route(self, q): ...", meta)
+    first, rest = out.split("\n", 1)
+    assert first == ("python file dev-rag/devrag/retrieve/query_router.py | "
+                     "function definition QueryRouter.route")
+    assert rest == "def route(self, q): ..."
+    body = {"file_path": "r.py", "language": "python", "entity_name": "r.py",
+            "entity_type": "module_body", "symbols": ["A", "B"]}
+    assert contextual_text("A = 1", body).split("\n")[0] == "python file r.py | defines A, B"
+
+
+def test_indexer_embeds_context_but_stores_raw_code(tmp_dir, indexer_deps):
+    store, meta, embedder, sparse_encoder = indexer_deps
+    chunk = Chunk(id="c1", text="def hello():\n    return 1\n", metadata={
+        "file_path": "main.py", "repo": "demo", "language": "python",
+        "entity_name": "hello", "entity_type": "function_definition", "line_start": 1, "line_end": 2})
+    indexer = CodeIndexer(store, meta, embedder, sparse_encoder)
+    indexer._index_chunks([chunk], "main.py", "hash", repo="demo")
+    embedded = embedder.embed.call_args[0][0]
+    assert embedded[0].startswith("python file demo/main.py | function definition hello\n")
+    stored = store.fetch_by_filter("code_chunks", {"file_path": "main.py"}, limit=5)
+    assert stored.documents == ["def hello():\n    return 1\n"]
+
+    embedder.embed.reset_mock()
+    off = CodeIndexer(store, meta, embedder, sparse_encoder, config=CodeConfig(embed_context=False))
+    off._index_chunks([chunk], "main.py", "hash", repo="demo")
+    assert embedder.embed.call_args[0][0] == ["def hello():\n    return 1\n"]

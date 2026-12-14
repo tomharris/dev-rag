@@ -129,15 +129,87 @@ UNROUTED = "unrouted"
 UNROUTED_COLLECTIONS = CODE_COLLECTIONS
 UNROUTED_HISTORY_COLLECTIONS = CODE_COLLECTIONS + PR_COLLECTIONS
 
+# A filter on a field that only one source carries pins the search to that
+# source, whatever the query says. Without this, `pr_number=8750` on an unrouted
+# query searched code_chunks alone — which has no `pr_number` field — and
+# returned nothing, though the PR was indexed. Several pinning filters are
+# AND-combined, so their collection sets intersect.
+_FILTER_COLLECTIONS: dict[str, list[str]] = {
+    "pr_number": PR_COLLECTIONS,
+    "issue_number": ISSUE_COLLECTIONS,
+    "ticket_key": JIRA_COLLECTIONS,
+    "page_id": SLITE_COLLECTIONS,
+    "session_id": SESSION_COLLECTIONS,
+    "channel_id": SLACK_COLLECTIONS,
+}
+
+# `chunk_type` values and the collections that store them (see the indexers).
+_CHUNK_TYPE_COLLECTIONS: dict[str, list[str]] = {
+    "description": ["pr_diffs", "issue_descriptions", "jira_descriptions"],
+    "comment": ["issue_discussions", "jira_discussions"],
+    "diff": ["pr_diffs"],
+    "review_comment": ["pr_discussions"],
+    "slite_page": SLITE_COLLECTIONS,
+    "document": DOC_COLLECTIONS,
+    "session_exchange": SESSION_COLLECTIONS,
+    "slack_thread": SLACK_COLLECTIONS,
+    "slack_window": SLACK_COLLECTIONS,
+}
+
+# Repo docs share code's (repo, file_path) namespace but live in `documents`,
+# so a `file_path` naming a doc must reach that collection. Mirrors
+# `doc_indexer.DOC_EXTENSIONS` (not imported, to keep this module dependency-free).
+_DOC_SUFFIXES = (".md", ".mdx", ".txt", ".rst", ".html", ".adoc")
+
+
+def _filter_collections(filters: dict, routed: list[str]) -> tuple[str, list[str]] | None:
+    """Return (label, collections) when *filters* pin the search to a source.
+
+    *routed* is what the query text alone would search; a `file_path` filter
+    keeps its PR collections, so "why did foo.py change" still reaches diffs.
+    """
+    sets: list[tuple[str, list[str]]] = []
+    for key, collections in _FILTER_COLLECTIONS.items():
+        if filters.get(key):
+            sets.append((key, collections))
+    chunk_type = filters.get("chunk_type")
+    if chunk_type and chunk_type in _CHUNK_TYPE_COLLECTIONS:
+        sets.append(("chunk_type", _CHUNK_TYPE_COLLECTIONS[chunk_type]))
+    file_path = filters.get("file_path")
+    if file_path:
+        base = DOC_COLLECTIONS if str(file_path).lower().endswith(_DOC_SUFFIXES) else CODE_COLLECTIONS
+        history = [c for c in PR_COLLECTIONS if c in routed]
+        sets.append(("file_path", base + history))
+    if not sets:
+        return None
+    allowed = set(ALL_COLLECTIONS)
+    for _, collections in sets:
+        allowed &= set(collections)
+    if not allowed:
+        # Contradictory filters can match nothing; search the first pinned
+        # source so the empty result is honest rather than a routing accident.
+        allowed = set(sets[0][1])
+    return f"filter:{sets[0][0]}", [c for c in ALL_COLLECTIONS if c in allowed]
+
 
 class QueryRouter:
-    def route(self, query: str, scope: str = "all") -> list[str]:
+    def route(self, query: str, scope: str = "all", filters: dict | None = None) -> list[str]:
+        """Return the collections to search.
+
+        An explicit *scope* wins. Otherwise a filter that pins one source
+        (`pr_number`, `chunk_type`, a doc's `file_path`, ...) decides, and only
+        then the query's wording. See `_FILTER_COLLECTIONS`.
+        """
         if scope in _SCOPES:
             return list(_SCOPES[scope])
         _, collections = self._match(query)
+        if filters:
+            pinned = _filter_collections(filters, collections)
+            if pinned is not None:
+                return pinned[1]
         return collections
 
-    def classify(self, query: str, scope: str = "all") -> str:
+    def classify(self, query: str, scope: str = "all", filters: dict | None = None) -> str:
         """Return the intent label a query routes under.
 
         Used for per-intent metric breakdowns: "usage" and "doc" queries are the
@@ -147,7 +219,11 @@ class QueryRouter:
         """
         if scope in _SCOPES:
             return f"scope:{scope}"
-        name, _ = self._match(query)
+        name, collections = self._match(query)
+        if filters:
+            pinned = _filter_collections(filters, collections)
+            if pinned is not None:
+                return pinned[0]
         return name
 
     def wants_history(self, query: str) -> bool:

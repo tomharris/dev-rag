@@ -183,7 +183,33 @@ ENTITY_NODE_TYPES: dict[str, list[str]] = {
         "method",
         "singleton_method",
     ],
+    # Shell scripts were one whole-file chunk cut at chunk_max_tokens, so a
+    # 500-line script was indexed from its first ~40 lines. Functions are now
+    # chunks; the script's top-level commands go to `module_body` chunks.
+    "bash": [
+        "function_definition",
+    ],
 }
+
+# A file too long for one chunk is cut into line windows rather than truncated
+# (the old fallback indexed only its first chunk_max_tokens * 4 chars). Capped
+# so a large data file (JSON fixtures, YAML dumps) can't flood the index.
+MAX_FILE_WINDOWS = 16
+WINDOW_OVERLAP_LINES = 3
+
+# Top-level statements outside every entity (module constants, routing tables,
+# a script's commands, JS `const f = () => …`) were indexed nowhere: a
+# `module_body` chunk holds each contiguous run of them, and the names they bind
+# go in its `symbols` payload so `find_symbol` can find them.
+_MODULE_BODY_LANGUAGES = frozenset({"python", "javascript", "typescript", "tsx", "go", "rust", "bash"})
+_IMPORT_NODE_TYPES = frozenset({
+    "import_statement", "import_from_statement", "future_import_statement",  # Python, JS/TS
+    "package_clause", "import_declaration",  # Go
+    "use_declaration", "extern_crate_declaration",  # Rust
+})
+# Below this a run is boilerplate (`logger = logging.getLogger(__name__)`,
+# `set -e`) that every file repeats, not worth a chunk of its own.
+MODULE_BODY_MIN_CHARS = 80
 
 # Entity nodes we still descend into, because their members are separate
 # entities (methods in a class/module/struct/interface). Nodes matching
@@ -529,6 +555,11 @@ def _leading_doc_comment(
             continue
         if not _is_comment_node(prev.type):
             break
+        # Rust `//!` / `/*!` inner docs describe the enclosing module (they
+        # are the file header), never the item after them — a `mod x;` right
+        # below a crate's `//!` block otherwise took the whole crate doc.
+        if language == "rust" and source[prev.start_byte:prev.start_byte + 3] in (b"//!", b"/*!"):
+            break
         # A blank line between comment and declaration means it documents
         # nothing. Measured from the anchor, never from skipped trivia.
         if anchor_row - prev.end_point[0] > 1:
@@ -615,6 +646,7 @@ def extract_chunks_from_file(
     doc_comment_max_lines: int = DOC_COMMENT_MAX_LINES,
     index_file_headers: bool = True,
     stored_path: str = "",
+    index_module_body: bool = True,
 ) -> list[Chunk]:
     """Parse *file_path* with tree-sitter and return a list of Chunks.
 
@@ -676,8 +708,9 @@ def extract_chunks_from_file(
     entity_nodes = _collect_entity_nodes(tree.root_node, target_types, language)
 
     if not entity_nodes:
+        bindings = _top_level_bindings(tree.root_node, language) if index_module_body else []
         return _whole_file_chunk(file_path, source, language, repo_name, max_tokens,
-                                 stored_path=stored_path)
+                                 stored_path=stored_path, bindings=bindings)
 
     chunks: list[Chunk] = []
     str_file_path = stored_path or str(file_path)
@@ -692,6 +725,12 @@ def extract_chunks_from_file(
         )
         if header is not None:
             chunks.append(header)
+
+    if index_module_body and language in _MODULE_BODY_LANGUAGES:
+        chunks.extend(_module_body_chunks(
+            tree.root_node, entity_nodes, file_path, source, language, repo_name,
+            max_tokens, stored_path=str_file_path,
+        ))
 
     for node in entity_nodes:
         entity_name = _get_entity_name(node, language)
@@ -826,6 +865,86 @@ def _file_header_chunk(
     )
 
 
+_NO_ENTITY_TYPES = frozenset({"file", "module_doc", "module_body"})
+
+
+def contextual_text(text: str, metadata: dict[str, Any]) -> str:
+    """The text embedded (dense and BM25) for a code chunk.
+
+    A chunk's code alone rarely says where it lives: a 40-line method body
+    never names its file, repo or class, so "how does dev-rag's router pick
+    collections" could not reach `QueryRouter.route` through either leg. One
+    location line ahead of the code carries the repo, path, entity and, for
+    module-level chunks, the names they define.
+    """
+    path = metadata.get("file_path", "")
+    repo = metadata.get("repo", "")
+    location = f"{repo}/{path}" if repo else path
+    language = metadata.get("language", "")
+    parts = [f"{language} file {location}".strip()]
+    name = metadata.get("entity_name")
+    entity_type = metadata.get("entity_type", "")
+    if name and entity_type not in _NO_ENTITY_TYPES:
+        parent = metadata.get("parent_entity")
+        qualified = f"{parent}.{name}" if parent else name
+        parts.append(f"{entity_type.replace('_', ' ')} {qualified}".strip())
+    symbols = metadata.get("symbols")
+    if symbols:
+        parts.append("defines " + ", ".join(symbols[:30]))
+    return " | ".join(parts) + "\n" + text
+
+
+def _window_lines(text: str, first_line: int, max_chars: int) -> list[tuple[int, int, str]]:
+    """Cut *text* into windows of whole lines, each at most *max_chars*.
+
+    Returns (line_start, line_end, text) with 1-based inclusive line numbers.
+    Consecutive windows share WINDOW_OVERLAP_LINES lines so a statement split at
+    a boundary is whole in one of them. At most MAX_FILE_WINDOWS windows; the
+    last is marked truncated when the text runs past them.
+    """
+    lines = text.rstrip("\n").split("\n")
+    n = len(lines)
+    windows: list[tuple[int, int, str]] = []
+    i = 0
+    while i < n and len(windows) < MAX_FILE_WINDOWS:
+        size = 0
+        j = i
+        while j < n and (j == i or size + len(lines[j]) + 1 <= max_chars):
+            size += len(lines[j]) + 1
+            j += 1
+        body = "\n".join(lines[i:j])
+        if len(body) > max_chars:  # a single over-long line
+            body = body[:max_chars] + "\n# ... (truncated)"
+        if body.strip():
+            windows.append((first_line + i, first_line + j - 1, body))
+        if j >= n:
+            break
+        i = max(j - WINDOW_OVERLAP_LINES, i + 1)
+    if windows and windows[-1][1] < first_line + n - 1:
+        start, end, body = windows[-1]
+        windows[-1] = (start, end, body + "\n# ... (truncated)")
+    return windows
+
+
+def _assign_symbols(
+    windows: list[tuple[int, int, str]], bindings: list[tuple[str, int]],
+) -> list[list[tuple[str, int]]]:
+    """Give each binding to the first window whose line range holds it."""
+    per_window: list[list[tuple[str, int]]] = [[] for _ in windows]
+    for name, line in bindings:
+        for k, (start, end, _) in enumerate(windows):
+            if start <= line <= end:
+                per_window[k].append((name, line))
+                break
+    return per_window
+
+
+def _symbol_metadata(symbols: list[tuple[str, int]]) -> dict[str, Any]:
+    if not symbols:
+        return {}
+    return {"symbols": [n for n, _ in symbols], "symbol_lines": [ln for _, ln in symbols]}
+
+
 def _whole_file_chunk(
     file_path: Path,
     source: bytes,
@@ -833,28 +952,226 @@ def _whole_file_chunk(
     repo_name: str,
     max_tokens: int = 512,
     stored_path: str = "",
+    bindings: list[tuple[str, int]] | None = None,
 ) -> list[Chunk]:
-    """Return a single whole-file Chunk when no entity nodes are found."""
+    """Return whole-file chunks when no entity nodes are found.
+
+    A file that fits is one chunk, as before. A longer one is cut into line
+    windows (`_window_lines`); the first keeps the old `__file__`/line-1 id.
+    """
     str_file_path = stored_path or str(file_path)
     text = source.decode("utf-8", errors="replace")
     if not text.strip():
         return []
     max_chars = max_tokens * CHARS_PER_TOKEN
-    if len(text) > max_chars:
-        text = text[:max_chars] + "\n# ... (truncated)"
-    chunk_id = _make_chunk_id(str_file_path, "__file__", 1, repo=repo_name)
-    metadata: dict[str, Any] = {
-        "file_path": str_file_path,
-        "language": language,
-        "entity_name": file_path.name,
-        "entity_type": "file",
-        "line_range": f"1-{text.count(chr(10)) + 1}",
-        "line_start": 1,
-        "line_end": text.count("\n") + 1,
-    }
-    if repo_name:
-        metadata["repo"] = repo_name
-    return [Chunk(id=chunk_id, text=text, metadata=metadata)]
+    if len(text) <= max_chars:
+        windows = [(1, text.count("\n") + 1, text)]
+    else:
+        windows = _window_lines(text, 1, max_chars)
+    chunks: list[Chunk] = []
+    for (line_start, line_end, body), symbols in zip(windows, _assign_symbols(windows, bindings or [])):
+        metadata: dict[str, Any] = {
+            "file_path": str_file_path,
+            "language": language,
+            "entity_name": file_path.name,
+            "entity_type": "file",
+            "line_range": f"{line_start}-{line_end}",
+            "line_start": line_start,
+            "line_end": line_end,
+            **_symbol_metadata(symbols),
+        }
+        if repo_name:
+            metadata["repo"] = repo_name
+        chunk_id = _make_chunk_id(str_file_path, "__file__", line_start, repo=repo_name)
+        chunks.append(Chunk(id=chunk_id, text=body, metadata=metadata))
+    return chunks
+
+
+def _node_text(node: Node | None) -> str:
+    if node is None or node.text is None:
+        return ""
+    return node.text.decode("utf-8", errors="replace")
+
+
+def _children_of_types(node: Node, types: tuple[str, ...], depth: int = 2) -> list[Node]:
+    """Named descendants of *node* of the given *types*, at most *depth* levels down."""
+    found: list[Node] = []
+    for child in node.named_children:
+        if child.type in types:
+            found.append(child)
+        elif depth > 1:
+            found.extend(_children_of_types(child, types, depth - 1))
+    return found
+
+
+def _python_targets(node: Node | None) -> list[str]:
+    if node is None:
+        return []
+    if node.type == "identifier":
+        return [_node_text(node)]
+    if node.type in ("pattern_list", "tuple_pattern", "list_pattern"):
+        return [_node_text(c) for c in node.named_children if c.type == "identifier"]
+    return []
+
+
+def _binding_names(node: Node, language: str) -> list[str]:
+    """Names a top-level statement binds (constants, variables, aliases)."""
+    t = node.type
+    if language == "python":
+        # The 1.28 grammar puts `assignment` directly under `module`; older
+        # ones wrap it in `expression_statement`.
+        if t == "assignment":
+            return _python_targets(node.child_by_field_name("left"))
+        if t == "expression_statement":
+            for child in node.named_children:
+                if child.type == "assignment":
+                    return _python_targets(child.child_by_field_name("left"))
+        return []
+    if language in ("javascript", "typescript", "tsx"):
+        if t == "export_statement":
+            return [n for c in node.named_children for n in _binding_names(c, language)]
+        if t in ("lexical_declaration", "variable_declaration"):
+            names = []
+            for decl in node.named_children:
+                if decl.type == "variable_declarator":
+                    name = decl.child_by_field_name("name")
+                    if name is not None and name.type == "identifier":
+                        names.append(_node_text(name))
+            return names
+        if t == "enum_declaration":
+            name = _node_text(node.child_by_field_name("name"))
+            return [name] if name else []
+        return []
+    if language == "go":
+        if t in ("const_declaration", "var_declaration"):
+            return [
+                _node_text(n)
+                for spec in _children_of_types(node, ("const_spec", "var_spec"))
+                for n in spec.children_by_field_name("name")
+            ]
+        return []
+    if language == "rust":
+        if t in ("const_item", "static_item", "type_item"):
+            name = _node_text(node.child_by_field_name("name"))
+            return [name] if name else []
+        return []
+    if language == "bash":
+        if t == "variable_assignment":
+            name = _node_text(node.child_by_field_name("name"))
+            return [name] if name else []
+        if t == "declaration_command":  # export/readonly/declare X=…
+            return [n for c in node.named_children if c.type == "variable_assignment"
+                    for n in _binding_names(c, language)]
+        return []
+    return []
+
+
+def _top_level_bindings(root: Node, language: str) -> list[tuple[str, int]]:
+    if language not in _MODULE_BODY_LANGUAGES:
+        return []
+    return [
+        (name, child.start_point[0] + 1)
+        for child in root.named_children
+        for name in _binding_names(child, language)
+    ]
+
+
+def _is_python_docstring(node: Node) -> bool:
+    if node.type in ("docstring", "string"):
+        return True
+    return node.type == "expression_statement" and len(node.named_children) == 1 \
+        and node.named_children[0].type == "string"
+
+
+def _module_body_chunks(
+    root: Node,
+    entity_nodes: list[Node],
+    file_path: Path,
+    source: bytes,
+    language: str,
+    repo_name: str,
+    max_tokens: int = 512,
+    stored_path: str = "",
+) -> list[Chunk]:
+    """Chunks for top-level statements that belong to no entity.
+
+    Walks the root's children and groups each contiguous run of statements that
+    are neither an entity (nor a wrapper ending where one ends: `export`,
+    `decorated_definition`) nor an import. The file's leading comment block is
+    left to the `module_doc` chunk, and a run's trailing comments are left as
+    the next entity's doc comment.
+    """
+    spans = [(n.start_byte, n.end_byte) for n in entity_nodes]
+
+    def covered(node: Node) -> bool:
+        # An entity, or a wrapper ending where one ends. A container whose
+        # members are entities (a Rust `impl`, which is never a chunk itself)
+        # would only repeat them.
+        for start, end in spans:
+            if start >= node.start_byte and end == node.end_byte:
+                return True
+            if node.type in _CONTAINER_NODE_TYPES and start >= node.start_byte and end <= node.end_byte:
+                return True
+        return False
+
+    runs: list[list[Node]] = []
+    current: list[Node] = []
+    seen_code = False
+    for child in root.named_children:
+        if _is_comment_node(child.type):
+            if seen_code:
+                current.append(child)
+            continue
+        if language == "python" and not seen_code and _is_python_docstring(child):
+            continue
+        seen_code = True
+        if covered(child) or child.type in _IMPORT_NODE_TYPES:
+            if current:
+                runs.append(current)
+            current = []
+            continue
+        current.append(child)
+    if current:
+        runs.append(current)
+
+    str_file_path = stored_path or str(file_path)
+    max_chars = max_tokens * CHARS_PER_TOKEN
+    chunks: list[Chunk] = []
+    for run in runs:
+        while run and _is_comment_node(run[-1].type):
+            run.pop()
+        if not run:
+            continue
+        text = source[run[0].start_byte:run[-1].end_byte].decode("utf-8", errors="replace")
+        if len(text.strip()) < MODULE_BODY_MIN_CHARS:
+            continue
+        bindings = [
+            (name, node.start_point[0] + 1)
+            for node in run for name in _binding_names(node, language)
+        ]
+        # Start the first window at the run's line, not mid-line, so its text
+        # and line numbers agree.
+        first_line = run[0].start_point[0] + 1
+        windows = _window_lines(text, first_line, max_chars)
+        for (line_start, line_end, body), symbols in zip(windows, _assign_symbols(windows, bindings)):
+            metadata: dict[str, Any] = {
+                "file_path": str_file_path,
+                "language": language,
+                "entity_name": file_path.name,
+                "entity_type": "module_body",
+                "line_range": f"{line_start}-{line_end}",
+                "line_start": line_start,
+                "line_end": line_end,
+                **_symbol_metadata(symbols),
+            }
+            if repo_name:
+                metadata["repo"] = repo_name
+            chunks.append(Chunk(
+                id=_make_chunk_id(str_file_path, "__module_body__", line_start, repo=repo_name),
+                text=body,
+                metadata=metadata,
+            ))
+    return chunks
 
 
 # ---------------------------------------------------------------------------
@@ -980,6 +1297,7 @@ class CodeIndexer:
                     doc_comment_max_lines=self._config.doc_comment_max_lines,
                     index_file_headers=self._config.index_file_headers,
                     stored_path=str_path,
+                    index_module_body=self._config.index_module_body,
                 )
                 if not chunks:
                     stats.files_empty += 1
@@ -1036,8 +1354,14 @@ class CodeIndexer:
             chunks = [chunks[i] for i in sorted(seen.values())]
 
         texts = [c.text for c in chunks]
-        embeddings = self._embedder.embed(texts)
-        sparse_embeddings = self._sparse_encoder.encode(texts)
+        # Embed with a location line ahead of the code; store the code as is,
+        # so results and get_chunk show exactly what is in the file.
+        if self._config.embed_context:
+            index_texts = [contextual_text(c.text, c.metadata) for c in chunks]
+        else:
+            index_texts = texts
+        embeddings = self._embedder.embed(index_texts)
+        sparse_embeddings = self._sparse_encoder.encode(index_texts)
 
         ids = [c.id for c in chunks]
         metadatas = [c.metadata for c in chunks]

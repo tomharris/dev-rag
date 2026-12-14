@@ -46,6 +46,7 @@ def _make_embedder(config):
     return OllamaEmbedder(
         model=config.embedding.model, ollama_url=config.embedding.ollama_url,
         batch_size=config.embedding.batch_size, max_tokens=config.embedding.max_tokens,
+        use_task_prefixes=config.embedding.task_prefixes,
     )
 
 
@@ -57,6 +58,7 @@ def _make_sparse_encoder(config):
         model_name=config.sparse_embedding.model,
         batch_size=config.sparse_embedding.batch_size,
         cache_dir=str(resolve_fastembed_cache_dir(config)),
+        split_identifiers=config.sparse_embedding.split_identifiers,
     )
 
 
@@ -122,7 +124,6 @@ def search(
     hybrid, reranker, config = _get_search_components()
     final_k = top_k if top_k > 0 else config.retrieval.final_k
     router = QueryRouter()
-    collections = router.route(query, scope=scope)
     where: dict = {}
     if repo:
         where["repo"] = repo
@@ -142,6 +143,7 @@ def search(
         where["channel_id"] = channel_id
     if file_path:
         where["file_path"] = file_path
+    collections = router.route(query, scope=scope, filters=where)
     meta = MetadataDB(str(Path("~/.local/share/devrag").expanduser() / "metadata.db"))
     prefer_repo = ""
     if not repo and config.retrieval.repo_boost:
@@ -153,7 +155,7 @@ def search(
                                  final_k, prefer_repo, timings=timings,
                                  expand=False if scope != "all" else expand)
     if config.retrieval.log_queries:
-        log_search(meta, query, collections, router.classify(query, scope=scope),
+        log_search(meta, query, collections, router.classify(query, scope=scope, filters=where),
                    timings, len(results))
     typer.echo(format_search_results(results, max_tokens or config.retrieval.max_result_tokens,
                                      check_freshness(results, meta)))
@@ -1016,12 +1018,13 @@ def eval_run(
     for case in test_cases:
         query = case["query"]
         scope = case.get("scope", "all")
-        collections = router.route(query, scope=scope)
+        filters = case.get("filters") or None
+        collections = router.route(query, scope=scope, filters=filters)
         # Same call the CLI and MCP server make, so the baseline measures the
         # pipeline users actually get — dedupe and final-k slice included. The
         # previous implementation reranked straight to top_k and skipped both.
         results = search_rank_dedupe(
-            hybrid, reranker, query, collections, case.get("filters") or None,
+            hybrid, reranker, query, collections, filters,
             config, top_k, prefer_repo,
             expand=False if scope != "all" else expand,
         )
@@ -1029,7 +1032,7 @@ def eval_run(
         search_results_map[query] = result_metas
         all_results.append({
             "query": query,
-            "classification": router.classify(query, scope=scope),
+            "classification": router.classify(query, scope=scope, filters=filters),
             "hop_type": case.get("hop_type", ""),
             "results": result_metas,
         })

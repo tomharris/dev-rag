@@ -245,3 +245,37 @@ def test_wants_history_is_false_for_how_and_where_questions():
               "what fields does the Chunk dataclass have",
               "how are markdown documents split into sections"]:
         assert not router.wants_history(q), q
+
+
+def test_pinning_filter_routes_to_its_source_regardless_of_wording():
+    """An unrouted query with pr_number searched code_chunks, which has no pr_number."""
+    router = QueryRouter()
+    assert router.route("retry logic", filters={"pr_number": 42}) == ["pr_diffs", "pr_discussions"]
+    assert router.route("retry logic", filters={"issue_number": 7}) == [
+        "issue_descriptions", "issue_discussions"]
+    assert router.route("how does it work", filters={"ticket_key": "PROJ-1"}) == [
+        "jira_descriptions", "jira_discussions"]
+    assert router.classify("retry logic", filters={"pr_number": 42}) == "filter:pr_number"
+
+
+def test_chunk_type_filter_routes_to_collections_that_store_it():
+    router = QueryRouter()
+    assert router.route("retry logic", filters={"chunk_type": "review_comment"}) == ["pr_discussions"]
+    assert router.route("retry logic", filters={"chunk_type": "document"}) == ["documents"]
+    # AND-combined with pr_number: only PR descriptions remain.
+    assert router.route("x", filters={"chunk_type": "description", "pr_number": 3}) == ["pr_diffs"]
+
+
+def test_file_path_filter_reaches_docs_and_keeps_history():
+    router = QueryRouter()
+    assert router.route("eval sets", filters={"file_path": "evals/README.md"}) == ["documents"]
+    assert router.route("how does it work", filters={"file_path": "devrag/cli.py"}) == ["code_chunks"]
+    assert router.route("why did we change this", filters={"file_path": "devrag/cli.py"}) == [
+        "code_chunks", "pr_diffs", "pr_discussions"]
+
+
+def test_repo_filter_and_explicit_scope_do_not_pin():
+    router = QueryRouter()
+    assert router.route("retry logic", filters={"repo": "dev-rag"}) == ["code_chunks"]
+    assert router.route("retry logic", scope="code", filters={"pr_number": 42}) == ["code_chunks"]
+    assert router.classify("retry logic", filters={"repo": "dev-rag"}) == "unrouted"

@@ -150,3 +150,35 @@ def test_embed_query_rejects_blank_without_calling_ollama():
     with pytest.raises(ValueError):
         embedder.embed_query("  ")
     assert route.call_count == 0  # rejected before any network round-trip
+
+
+def _capture_inputs():
+    sent: list[list[str]] = []
+
+    def handler(request):
+        import json
+        body = json.loads(request.content.decode())
+        sent.append(body["input"])
+        return httpx.Response(200, json={"embeddings": [[0.1]] * len(body["input"])})
+
+    respx.post("http://localhost:11434/api/embed").mock(side_effect=handler)
+    return sent
+
+
+@respx.mock
+def test_nomic_documents_and_queries_get_task_prefixes():
+    """nomic-embed-text requires search_document:/search_query: prefixes."""
+    sent = _capture_inputs()
+    embedder = OllamaEmbedder(model="nomic-embed-text:latest")
+    embedder.embed(["def route(q): ...", "   "])
+    embedder.embed_query("how are queries routed")
+    assert sent[0] == ["search_document: def route(q): ..."]  # blank input stays skipped
+    assert sent[1] == ["search_query: how are queries routed"]
+
+
+@respx.mock
+def test_task_prefixes_off_or_unknown_model_sends_text_unchanged():
+    sent = _capture_inputs()
+    OllamaEmbedder(model="nomic-embed-text", use_task_prefixes=False).embed_query("q")
+    OllamaEmbedder(model="mxbai-embed-large").embed(["doc"])
+    assert sent == [["q"], ["doc"]]

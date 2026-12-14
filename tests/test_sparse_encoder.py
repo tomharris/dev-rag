@@ -81,3 +81,33 @@ def test_sparse_encoder_passes_cache_dir_on_both_paths():
     assert mock_ste.call_args_list[0].kwargs.get("cache_dir") == "/tmp/devrag-fe"
     assert mock_ste.call_args_list[0].kwargs.get("local_files_only") is True
     assert mock_ste.call_args_list[1].kwargs.get("cache_dir") == "/tmp/devrag-fe"
+
+
+def test_split_identifiers_appends_words_of_compound_names():
+    from devrag.ingest.sparse_encoder import split_identifiers
+    out = split_identifiers("def extract_chunks_from_file(path): return findSymbol(HTTPServer, x)")
+    assert out.startswith("def extract_chunks_from_file(path)")
+    tail = out.splitlines()[-1].split()
+    assert tail == ["extract", "chunks", "from", "file", "find", "symbol", "http", "server"]
+    assert split_identifiers("plain words only") == "plain words only"
+
+
+def test_encode_and_query_use_split_identifiers():
+    enc = BM25SparseEncoder()
+    model = MagicMock()
+    model.embed.return_value = [MagicMock(indices=np.array([1]), values=np.array([1.0]))]
+    model.query_embed.return_value = iter([MagicMock(indices=np.array([1]), values=np.array([1.0]))])
+    enc._model = model
+    enc.encode(["call find_symbol"])
+    enc.encode_query("findSymbol")
+    assert model.embed.call_args[0][0] == ["call find_symbol\nfind symbol"]
+    assert model.query_embed.call_args[0][0] == "findSymbol\nfind symbol"
+
+
+def test_split_identifiers_can_be_disabled():
+    enc = BM25SparseEncoder(split_identifiers=False)
+    model = MagicMock()
+    model.embed.return_value = [MagicMock(indices=np.array([1]), values=np.array([1.0]))]
+    enc._model = model
+    enc.encode(["call find_symbol"])
+    assert model.embed.call_args[0][0] == ["call find_symbol"]

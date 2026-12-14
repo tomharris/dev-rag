@@ -32,6 +32,7 @@ PAYLOAD_INDEX_FIELDS: dict[str, PayloadSchemaType] = {
     "session_id": PayloadSchemaType.KEYWORD,
     "channel_id": PayloadSchemaType.KEYWORD,
     "chunk_type": PayloadSchemaType.KEYWORD,
+    "symbols": PayloadSchemaType.KEYWORD,  # top-level bindings, for find_symbol
 }
 
 

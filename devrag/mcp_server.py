@@ -86,6 +86,7 @@ def _get_embedder() -> OllamaEmbedder:
             ollama_url=config.embedding.ollama_url,
             batch_size=config.embedding.batch_size,
             max_tokens=config.embedding.max_tokens,
+            use_task_prefixes=config.embedding.task_prefixes,
         )
     return _embedder
 
@@ -100,6 +101,7 @@ def _get_sparse_encoder() -> BM25SparseEncoder:
             model_name=config.sparse_embedding.model,
             batch_size=config.sparse_embedding.batch_size,
             cache_dir=str(resolve_fastembed_cache_dir(config)),
+            split_identifiers=config.sparse_embedding.split_identifiers,
         )
     return _sparse_encoder
 
@@ -171,7 +173,6 @@ def search(
     config = _get_config()
     final_k = top_k if top_k > 0 else config.retrieval.final_k
     router = QueryRouter()
-    collections = router.route(query, scope=scope)
     where: dict = {}
     if repo:
         where["repo"] = repo
@@ -191,6 +192,7 @@ def search(
         where["channel_id"] = channel_id
     if file_path:
         where["file_path"] = file_path
+    collections = router.route(query, scope=scope, filters=where)
     where = where or None
     hybrid = HybridSearch(
         vector_store=_get_vector_store(),
@@ -207,7 +209,7 @@ def search(
                                  prefer_repo, timings=timings,
                                  expand=False if scope != "all" else expand)
     if config.retrieval.log_queries:
-        log_search(_get_metadata_db(), query, collections, router.classify(query, scope=scope),
+        log_search(_get_metadata_db(), query, collections, router.classify(query, scope=scope, filters=where),
                    timings, len(results))
     return format_search_results(results, max_tokens or config.retrieval.max_result_tokens,
                                  check_freshness(results, _get_metadata_db()))

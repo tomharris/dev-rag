@@ -468,3 +468,48 @@ def test_slot_budget_of_zero_lets_real_results_take_every_slot():
     results = search_rank_dedupe(hybrid, None, "why did auth change", ["code_chunks"],
                                  None, config, final_k=2)
     assert [r.chunk_id for r in results] == ["c1", "c2"]
+
+
+def _result(path, score, repo="app"):
+    return SearchResult(chunk_id=path, text="", score=score,
+                        metadata={"file_path": path, "repo": repo})
+
+
+def test_test_files_are_demoted_unless_the_query_mentions_tests():
+    from devrag.retrieve.hybrid_search import apply_ranking_adjustments
+    results = [_result("tests/test_router.py", 10.0), _result("devrag/router.py", 9.5),
+               _result("devrag/other.py", 0.0)]
+    demoted = apply_ranking_adjustments(results, "", 0.0, test_penalty=0.1, query="how are queries routed")
+    assert [r.metadata["file_path"] for r in demoted][:2] == ["devrag/router.py", "tests/test_router.py"]
+    kept = apply_ranking_adjustments(results, "", 0.0, test_penalty=0.1, query="which tests cover routing")
+    assert kept[0].metadata["file_path"] == "tests/test_router.py"
+    assert apply_ranking_adjustments(results, "", 0.0, test_penalty=0.0, query="q") is results
+
+
+def test_repo_boost_and_test_penalty_compose_in_one_sort():
+    from devrag.retrieve.hybrid_search import apply_ranking_adjustments
+    results = [_result("src/a.py", 10.0, repo="other"), _result("src/b.py", 9.0, repo="mine"),
+               _result("tests/test_b.py", 9.6, repo="mine"), _result("src/z.py", 0.0, repo="other")]
+    ranked = apply_ranking_adjustments(results, "mine", 0.15, test_penalty=0.1, query="how does b work")
+    # b.py: 9 + 1.5 = 10.5; test_b: 9.6 + 1.5 - 1.0 = 10.1; a.py: 10.0
+    assert [r.metadata["file_path"] for r in ranked] == ["src/b.py", "tests/test_b.py", "src/a.py", "src/z.py"]
+
+
+def test_search_rank_dedupe_applies_test_penalty_from_config():
+    store = MagicMock()
+    store.hybrid_query.return_value = QueryResult(
+        ids=["t", "c", "z"], documents=["", "", ""],
+        metadatas=[{"file_path": "tests/test_x.py"}, {"file_path": "x.py"}, {"file_path": "y.py"}],
+        distances=[0.9, 0.85, 0.1],
+    )
+    embedder = MagicMock()
+    embedder.embed_query.return_value = [0.1]
+    sparse = MagicMock()
+    sparse.encode_query.return_value = SparseVector(indices=[], values=[])
+    hybrid = HybridSearch(vector_store=store, embedder=embedder, sparse_encoder=sparse)
+    config = _config(max_per_source=2)
+    results = search_rank_dedupe(hybrid, None, "how does x work", ["code_chunks"], None, config, final_k=3)
+    assert results[0].metadata["file_path"] == "x.py"
+    config.retrieval.test_penalty = 0.0
+    results = search_rank_dedupe(hybrid, None, "how does x work", ["code_chunks"], None, config, final_k=3)
+    assert results[0].metadata["file_path"] == "tests/test_x.py"

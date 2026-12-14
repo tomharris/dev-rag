@@ -8,6 +8,23 @@ logger = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN = 4
 
+# Task prefixes some embedding models are trained with. nomic-embed-text's model
+# card says documents and queries *must* be prefixed; without them its query and
+# document vectors land in different regions and retrieval quality drops.
+# Changing this requires `devrag reindex --all`: stored vectors were embedded
+# without the prefix, and mixing the two halves weakens every match.
+_TASK_PREFIXES: dict[str, tuple[str, str]] = {
+    "nomic-embed": ("search_document: ", "search_query: "),
+}
+
+
+def task_prefixes(model: str) -> tuple[str, str]:
+    """Return (document_prefix, query_prefix) for *model*, or empty strings."""
+    for key, prefixes in _TASK_PREFIXES.items():
+        if key in model:
+            return prefixes
+    return "", ""
+
 
 class OllamaEmbedder:
     def __init__(
@@ -16,11 +33,15 @@ class OllamaEmbedder:
         ollama_url: str = "http://localhost:11434",
         batch_size: int = 64,
         max_tokens: int = 8192,
+        use_task_prefixes: bool = True,
     ) -> None:
         self.model = model
         self.ollama_url = ollama_url.rstrip("/")
         self.batch_size = batch_size
         self.max_chars = max_tokens * CHARS_PER_TOKEN
+        self.document_prefix, self.query_prefix = (
+            task_prefixes(model) if use_task_prefixes else ("", "")
+        )
 
     def _truncate(self, text: str) -> str:
         if len(text) > self.max_chars:
@@ -32,6 +53,12 @@ class OllamaEmbedder:
         return text
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        """Embed documents (chunks), with the model's document prefix if any."""
+        if self.document_prefix:
+            texts = [self.document_prefix + t if t.strip() else t for t in texts]
+        return self._embed_raw(texts)
+
+    def _embed_raw(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
 
@@ -91,4 +118,4 @@ class OllamaEmbedder:
         """
         if not text.strip():
             raise ValueError("embed_query() requires non-empty text")
-        return self.embed([text])[0]
+        return self._embed_raw([self.query_prefix + text])[0]
