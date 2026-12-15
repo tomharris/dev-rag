@@ -487,6 +487,7 @@ def index_prs(
 @index_app.command("issues")
 def index_issues(
     repo: str = typer.Argument(..., help="GitHub repo (owner/name)"),
+    repair: bool = typer.Option(False, "--repair", help="Reconcile the lookback window without moving the cursor."),
     since: str = typer.Option("90d", help="Lookback period (e.g. 90d)"),
 ):
     """Sync GitHub issues for a repository."""
@@ -511,7 +512,7 @@ def index_issues(
     github = GitHubClient(token=token, verify=resolve_verify(config.network.ca_bundle))
     indexer = IssueIndexer(store, meta, embedder, sparse_encoder, github, chunk_max_tokens=config.issues.chunk_max_tokens,
                            include_labels=config.issues.include_labels, exclude_labels=config.issues.exclude_labels)
-    stats = indexer.sync(repo, since_days=days)
+    stats = indexer.sync(repo, since_days=days, repair=repair)
     typer.echo(format_issue_sync_stats(stats))
 
 

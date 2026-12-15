@@ -714,3 +714,15 @@ class MetadataDB:
 
     def close(self) -> None:
         self._conn.close()
+
+    @staticmethod
+    def write_remote(conn, identity, ids):
+        kind, scope, key = identity
+        table, owner, item = {
+            "issue": ("issue_chunk_sources", "repo", "issue_number"),
+        }[kind]
+        conn.execute(f"DELETE FROM {table} WHERE {owner}=? AND {item}=?", (scope, key))
+        conn.executemany(
+            f"INSERT INTO {table} (chunk_id, {owner}, {item}) VALUES (?, ?, ?)",
+            [(chunk_id, scope, key) for chunk_id in ids],
+        )

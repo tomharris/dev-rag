@@ -203,7 +203,8 @@ devrag index prs owner/repo --since 180d   # Override cursor for backfill
 
 # GitHub Issues (incremental, skips PRs)
 devrag index issues owner/repo             # Last 90 days
-devrag index issues owner/repo --since 30d # Custom lookback
+devrag index issues owner/repo --since 30d # Initial lookback
+devrag index issues owner/repo --repair --since 180d  # Reconcile issues updated in this window, preserving the cursor
 
 # Jira Cloud tickets (incremental via JQL)
 export JIRA_EMAIL=you@company.com
