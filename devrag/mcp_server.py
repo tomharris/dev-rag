@@ -290,7 +290,9 @@ def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_d
         with_docs: Also index the repo's docs into the documents collection (default True).
     """
     repo_path = Path(path).resolve()
+    repo_name = name or repo_path.name
     if not repo_path.exists():
+        _get_metadata_db().skip_attempt(repo_name, str(repo_path))
         return f"Error: path '{path}' does not exist."
     config = _get_config()
     indexer = CodeIndexer(
@@ -309,7 +311,6 @@ def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_d
             sparse_encoder=_get_sparse_encoder(),
             config=config,
         )
-    repo_name = name or repo_path.name
     from devrag.ingest.refresh import refresh_checkouts
     lines = []
     summary = refresh_checkouts(

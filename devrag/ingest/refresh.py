@@ -84,7 +84,7 @@ def refresh_all_repos(
         repo_dir = Path(path)
         if not repo_dir.is_dir():
             if meta:
-                meta.skip_attempt(name)
+                meta.skip_attempt(name, path)
             emit(
                 f"⚠ skipping {name}: directory not found at {path} "
                 f"(run 'devrag index remove-repo {name}' to drop it)"

@@ -219,3 +219,53 @@ def test_cli_and_mcp_report_same_partial_docs(tmp_path, monkeypatch, vector_stor
     assert "partial (1 file failed)" in mcp_server.status()
     assert "partial (1 file failed)" in runner.invoke(cli.app, ["status"]).stdout
     meta.close()
+
+
+def test_named_reindex_records_missing_checkout(tmp_path, monkeypatch, vector_store):
+    from typer.testing import CliRunner
+    from devrag import cli
+    from devrag.stores.metadata_db import MetadataDB
+    from devrag.stores.qdrant_store import QdrantStore
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(QdrantStore, "from_config", lambda config: vector_store)
+    meta = MetadataDB(str(tmp_path / ".local/share/devrag/metadata.db"))
+    meta.begin_attempt("api", str(tmp_path / "missing"))
+    meta.finish_attempt("api", "abc1234", 0)
+
+    result = CliRunner().invoke(cli.app, ["reindex", "--name", "api"])
+    assert result.exit_code == 1
+    state = meta.get_repo_states()["api"]
+    assert state.outcome == "skipped"
+    assert state.commit == "abc1234"
+    meta.close()
+
+
+def test_mcp_index_records_missing_registered_checkout(tmp_path, monkeypatch):
+    from devrag import mcp_server
+    from devrag.stores.metadata_db import MetadataDB
+
+    root = tmp_path / "missing"
+    meta = MetadataDB(str(tmp_path / "metadata.db"))
+    meta.begin_attempt("api", str(root))
+    meta.finish_attempt("api", "abc1234", 0)
+    monkeypatch.setattr(mcp_server, "_metadata_db", meta)
+
+    assert mcp_server.index_repo(str(root), name="api") == f"Error: path '{root}' does not exist."
+    state = meta.get_repo_states()["api"]
+    assert state.outcome == "skipped"
+    assert state.commit == "abc1234"
+    meta.close()
+
+
+def test_missing_path_does_not_mark_another_checkout_skipped(tmp_path):
+    from devrag.stores.metadata_db import MetadataDB
+
+    meta = MetadataDB(str(tmp_path / "metadata.db"))
+    meta.begin_attempt("api", str(tmp_path / "registered"))
+    meta.finish_attempt("api", "abc1234", 0)
+    refresh_all_repos(
+        [("api", str(tmp_path / "other"))], meta=meta, index_repo=lambda *_: None,
+    )
+    assert meta.get_repo_states()["api"].outcome == "complete"
+    meta.close()

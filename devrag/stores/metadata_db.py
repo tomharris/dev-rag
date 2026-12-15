@@ -258,11 +258,11 @@ class MetadataDB:
             repo TEXT PRIMARY KEY, attempted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             outcome TEXT NOT NULL, files_failed INTEGER DEFAULT 0)""")
 
-    def skip_attempt(self, repo: str):
+    def skip_attempt(self, repo: str, path: str) -> None:
         self._ensure_attempts()
         self._conn.execute(
             "INSERT OR REPLACE INTO repo_attempts(repo, outcome) "
-            "SELECT repo, 'skipped' FROM code_repos WHERE repo=?", (repo,)
+            "SELECT repo, 'skipped' FROM code_repos WHERE repo=? AND repo_path=?", (repo, path)
         )
         self._conn.commit()
 

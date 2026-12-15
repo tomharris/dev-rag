@@ -879,7 +879,8 @@ def reindex(
             raise typer.Exit(1)
         repo_name, repo_path = match
         repo_dir = Path(repo_path)
-        if not repo_dir.exists():
+        if not repo_dir.is_dir():
+            meta.skip_attempt(repo_name, repo_path)
             typer.echo(f"Directory not found: {repo_path}")
             raise typer.Exit(1)
 
