@@ -109,3 +109,17 @@ def test_client_error_is_not_retried():
     with pytest.raises(httpx.HTTPStatusError):
         list(_client(max_retries=3).search_issues("bad jql", ["summary"]))
     assert route.call_count == 1
+
+
+@respx.mock
+def test_comment_pages_must_be_complete():
+    route = respx.get(f"{BASE}/issue/DEV-1/comment").mock(side_effect=[
+        httpx.Response(200, json={"startAt": 0, "total": 2, "comments": [{"id": 1}]}),
+        httpx.Response(200, json={"startAt": 1, "total": 2, "comments": [{"id": 2}]}),
+        httpx.Response(200, json={"startAt": 0, "total": 2, "comments": []}),
+    ])
+    client = _client()
+    assert client.get_comments("DEV-1") == [{"id": 1}, {"id": 2}]
+    assert route.calls[1].request.url.params["startAt"] == "1"
+    with pytest.raises(ValueError, match="Incomplete"):
+        client.get_comments("DEV-1")

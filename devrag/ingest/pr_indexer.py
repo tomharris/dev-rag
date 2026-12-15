@@ -2,6 +2,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
+from devrag.ingest.replacement import ReplacementWriter, Source
 from devrag.types import Chunk, PRSyncStats
 from devrag.utils.github import GitHubClient, bare_repo_name, parse_diff_hunks
 
@@ -94,15 +95,16 @@ class PRIndexer:
     def __init__(self, vector_store, metadata_db, embedder, sparse_encoder, github_client, chunk_max_tokens: int = 512) -> None:
         self.vector_store = vector_store
         self.metadata_db = metadata_db
-        self.embedder = embedder
-        self.sparse_encoder = sparse_encoder
+        self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.github = github_client
         self.chunk_max_tokens = chunk_max_tokens
 
-    def sync(self, repo: str, since_days: int | None = None) -> PRSyncStats:
+    def sync(self, repo: str, since_days: int | None = None, *, repair: bool = False) -> PRSyncStats:
         stats = PRSyncStats()
         # Idempotent; see devrag/ingest/migrations.py.
         backfill_bare_repo_name(self.vector_store, ["pr_diffs", "pr_discussions"], repo)
+        if repair and since_days is None:
+            since_days = 90
         if since_days is not None:
             since_date = (datetime.now(timezone.utc) - timedelta(days=since_days)).isoformat()
         else:
@@ -124,47 +126,22 @@ class PRIndexer:
             if updated_at and updated_at > latest_updated:
                 latest_updated = updated_at
 
-            self.metadata_db.delete_chunks_for_pr(repo, pr["number"])
             files = self.github.get_pr_files(repo, pr["number"])
             comments = self.github.get_pr_comments(repo, pr["number"])
             chunks = chunk_pr(pr, files, comments, repo=repo, max_tokens=self.chunk_max_tokens)
-            if not chunks:
-                stats.prs_indexed += 1
-                continue
-
-            texts = [c.text for c in chunks]
-            embeddings = self.embedder.embed(texts)
-            sparse_embeddings = self.sparse_encoder.encode(texts)
-            embed_map = {c.id: embeddings[i] for i, c in enumerate(chunks)}
-            sparse_map = {c.id: sparse_embeddings[i] for i, c in enumerate(chunks)}
-
-            diff_chunks = [c for c in chunks if c.metadata["chunk_type"] in ("diff", "description")]
-            discussion_chunks = [c for c in chunks if c.metadata["chunk_type"] == "review_comment"]
-
-            if diff_chunks:
-                self.vector_store.upsert(
-                    collection="pr_diffs", ids=[c.id for c in diff_chunks],
-                    embeddings=[embed_map[c.id] for c in diff_chunks],
-                    documents=[c.text for c in diff_chunks],
-                    metadatas=[c.metadata for c in diff_chunks],
-                    sparse_embeddings=[sparse_map[c.id] for c in diff_chunks],
-                    wait=False,
-                )
-            if discussion_chunks:
-                self.vector_store.upsert(
-                    collection="pr_discussions", ids=[c.id for c in discussion_chunks],
-                    embeddings=[embed_map[c.id] for c in discussion_chunks],
-                    documents=[c.text for c in discussion_chunks],
-                    metadatas=[c.metadata for c in discussion_chunks],
-                    sparse_embeddings=[sparse_map[c.id] for c in discussion_chunks],
-                    wait=False,
-                )
-
-            chunk_sources = [(c.id, repo, pr["number"]) for c in chunks]
-            self.metadata_db.set_pr_chunk_sources_batch(chunk_sources)
-
+            self.writer.remote(
+                Source("pr", repo, str(pr["number"])),
+                {
+                    "pr_diffs": [c for c in chunks if c.metadata["chunk_type"] in ("description", "diff")],
+                    "pr_discussions": [c for c in chunks if c.metadata["chunk_type"] == "review_comment"],
+                },
+                {"repo_full": repo, "pr_number": pr["number"]},
+            )
             stats.prs_indexed += 1
             stats.chunks_created += len(chunks)
 
-        self.metadata_db.set_pr_sync_cursor(repo, latest_updated)
+        if not repair:
+            if self.metadata_db.pending_keys("pr", repo):
+                raise RuntimeError("Unfinished PR replacement. Retry with --repair and a wider --since.")
+            self.metadata_db.set_pr_sync_cursor(repo, latest_updated)
         return stats

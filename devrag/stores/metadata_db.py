@@ -719,6 +719,8 @@ class MetadataDB:
     def write_remote(conn, identity, ids):
         kind, scope, key = identity
         table, owner, item = {
+            "pr": ("pr_chunk_sources", "repo", "pr_number"),
+            "jira": ("jira_chunk_sources", "instance_url", "ticket_key"),
             "issue": ("issue_chunk_sources", "repo", "issue_number"),
         }[kind]
         conn.execute(f"DELETE FROM {table} WHERE {owner}=? AND {item}=?", (scope, key))

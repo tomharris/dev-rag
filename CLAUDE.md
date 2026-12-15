@@ -131,6 +131,13 @@ Already-synced PR/issue chunks are *not* revisited by cursor-based sync, so `bac
 
 GitHub issue sync fetches all comments before replacing both collections. Inventory uses paginated Qdrant IDs filtered by `repo_full` and `issue_number` to remove stale comments even if their mappings were lost. `devrag index issues owner/repo --repair --since 180d` revisits matching issues without advancing the incremental cursor. Respect configured label filters.
 
+To repair stale PR diffs, review comments or Jira discussions, run
+`devrag index prs owner/repo --repair --since 180d` or
+`devrag index jira --repair --since 180d`. Choose a window covering the
+affected updates. Repair preserves the sync cursor and reconciles only items
+returned by the repo query or configured JQL. Jira sync fetches remaining
+comment pages before retiring stale points.
+
 ### Document IDs and upgrades
 
 Use a distinct registered name for each repo (`devrag index repo . --name my-repo`). In `devrag/ingest/doc_indexer.py`, `chunk_document(..., repo=...)` passes that name into `_make_doc_chunk_id` for every section and split chunk. The hash includes the repo, relative file path, section path and chunk ordinal. A payload tag alone cannot prevent collisions because Qdrant point IDs and the SQLite `chunk_sources` primary key both derive from the chunk ID. Preserve the standalone hash format for `repo=""`.

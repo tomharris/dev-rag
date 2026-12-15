@@ -457,6 +457,7 @@ def index_docs_cmd(
 @index_app.command("prs")
 def index_prs(
     repo: str = typer.Argument(..., help="GitHub repo (owner/name)"),
+    repair: bool = typer.Option(False, "--repair", help="Reconcile the lookback window without moving the cursor."),
     since: str | None = typer.Option(None, help="Lookback period (e.g. 90d). If set, overrides the stored cursor; otherwise incremental sync from cursor (or 90d on first run)."),
 ):
     """Sync GitHub PRs for a repository."""
@@ -480,7 +481,7 @@ def index_prs(
     sparse_encoder = _make_sparse_encoder(config)
     github = GitHubClient(token=token, verify=resolve_verify(config.network.ca_bundle))
     indexer = PRIndexer(store, meta, embedder, sparse_encoder, github, chunk_max_tokens=config.prs.chunk_max_tokens)
-    stats = indexer.sync(repo, since_days=days)
+    stats = indexer.sync(repo, since_days=days, repair=repair)
     typer.echo(format_pr_sync_stats(stats))
 
 
@@ -518,6 +519,7 @@ def index_issues(
 
 @index_app.command("jira")
 def index_jira(
+    repair: bool = typer.Option(False, "--repair", help="Reconcile the lookback window without moving the cursor."),
     since: str = typer.Option("90d", help="Lookback period (e.g. 90d)"),
 ):
     """Sync Jira Cloud tickets based on configured JQL filter."""
@@ -549,7 +551,7 @@ def index_jira(
     jira = JiraClient(instance_url=config.jira.instance_url, email=email, api_token=token,
                       verify=resolve_verify(config.network.ca_bundle))
     indexer = JiraIndexer(store, meta, embedder, sparse_encoder, jira, chunk_max_tokens=config.jira.chunk_max_tokens)
-    stats = indexer.sync(config.jira.instance_url, config.jira.jql, since_days=days)
+    stats = indexer.sync(config.jira.instance_url, config.jira.jql, since_days=days, repair=repair)
     typer.echo(format_jira_sync_stats(stats))
 
 
