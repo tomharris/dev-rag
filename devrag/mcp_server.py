@@ -21,7 +21,7 @@ from devrag.ingest.slack_indexer import SlackIndexer
 from devrag.ingest.slite_indexer import SliteIndexer
 from devrag.ingest.sparse_encoder import BM25SparseEncoder
 from devrag.retrieve.chunk_lookup import get_chunk as _get_chunk
-from devrag.retrieve.freshness import check_freshness, describe_index, describe_index
+from devrag.retrieve.freshness import check_freshness, describe_index
 from devrag.retrieve.hybrid_search import HybridSearch, search_rank_dedupe
 from devrag.retrieve.metrics import log_search
 from devrag.retrieve.query_router import QueryRouter
@@ -32,7 +32,7 @@ from devrag.stores.qdrant_store import QdrantStore
 from devrag.stores.metadata_db import MetadataDB
 from devrag.utils.git import infer_repo
 from devrag.utils.http import resolve_verify
-from devrag.utils.formatters import format_chunk, format_doc_index_stats, format_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_doc_stats, format_repo_map, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
+from devrag.utils.formatters import format_chunk, format_doc_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_map, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
 from devrag.utils.locks import repo_lock
 from devrag.utils.github import GitHubClient
 from devrag.utils.jira_client import JiraClient
@@ -290,7 +290,9 @@ def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_d
         with_docs: Also index the repo's docs into the documents collection (default True).
     """
     repo_path = Path(path).resolve()
+    repo_name = name or repo_path.name
     if not repo_path.exists():
+        _get_metadata_db().skip_attempt(repo_name, str(repo_path))
         return f"Error: path '{path}' does not exist."
     config = _get_config()
     indexer = CodeIndexer(
@@ -309,17 +311,15 @@ def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_d
             sparse_encoder=_get_sparse_encoder(),
             config=config,
         )
-    repo_name = name or repo_path.name
-    with repo_lock(repo_name):
-        stats = indexer.index_repo(repo_path, incremental=incremental, repo_name=repo_name)
-        out = format_index_stats(stats)
-        if doc_indexer:
-            doc_stats = doc_indexer.index_repo_docs(
-                repo_path, repo_name=repo_name, incremental=incremental,
-                exclude_patterns=config.code.exclude_patterns,
-            )
-            out += "\n" + format_repo_doc_stats(doc_stats)
-    return out
+    from devrag.ingest.refresh import refresh_checkouts
+    lines = []
+    summary = refresh_checkouts(
+        [(repo_name, str(repo_path))], _get_metadata_db(), indexer, doc_indexer,
+        log=lines.append, lock=repo_lock, full=not incremental,
+        exclude_patterns=config.code.exclude_patterns,
+    )
+    lines.append(summary.footer())
+    return "\n".join(lines)
 
 
 @mcp.tool
@@ -357,7 +357,7 @@ def refresh(full: bool = False) -> str:
         full: Force a clean per-repo rebuild (remove each repo's chunks, then
             re-index non-incrementally) instead of an incremental refresh.
     """
-    from devrag.ingest.refresh import refresh_all_repos
+    from devrag.ingest.refresh import refresh_checkouts
 
     config = _get_config()
     store = _get_vector_store()
@@ -382,43 +382,12 @@ def refresh(full: bool = False) -> str:
     )
     lines: list[str] = []
 
-    def _index(repo_dir, name, incremental):
-        stats = code_indexer.index_repo(repo_dir, incremental=incremental, repo_name=name)
-        lines.append(format_index_stats(stats))
-        return stats
-
-    def _index_docs(repo_dir, name, incremental):
-        doc_stats = doc_indexer.index_repo_docs(
-            repo_dir, repo_name=name, incremental=incremental,
-            exclude_patterns=config.code.exclude_patterns,
-        )
-        lines.append(format_repo_doc_stats(doc_stats))
-        return doc_stats
-
-    def _remove(name):
-        chunk_ids = meta._conn.execute(
-            "SELECT chunk_id FROM chunk_sources WHERE repo = ?", (name,)
-        ).fetchall()
-        ids = [r[0] for r in chunk_ids]
-        if ids:
-            store.delete("code_chunks", ids)
-            store.delete("documents", ids)
-        meta.remove_repo(name)
-        return len(ids)
-
-    summary = refresh_all_repos(
-        repos,
-        index_repo=_index,
-        index_repo_docs=_index_docs if config.code.index_docs else None,
-        remove_repo=_remove,
-        lock=repo_lock,
-        full=full,
-        log=lines.append,
+    summary = refresh_checkouts(
+        repos, meta, code_indexer, doc_indexer if config.code.index_docs else None,
+        log=lines.append, lock=repo_lock, full=full, clear_store=store,
+        exclude_patterns=config.code.exclude_patterns,
     )
-    footer = f"Refreshed {summary.refreshed} repo(s)"
-    if summary.skipped:
-        footer += f", skipped {summary.skipped} (missing directories)"
-    lines.append(footer + ".")
+    lines.append(summary.footer())
     return "\n".join(lines)
 
 

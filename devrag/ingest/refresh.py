@@ -13,7 +13,10 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
+
 from typing import Callable, ContextManager, Optional
+
+from devrag.utils.git import head_commit
 
 
 @dataclass
@@ -21,8 +24,22 @@ class RefreshSummary:
     """Outcome of a refresh sweep."""
 
     refreshed: int = 0
+    partial: int = 0
+    files_failed: int = 0
+    aborted: int = 0
     skipped: int = 0
     skipped_repos: list[tuple[str, str]] = field(default_factory=list)
+
+    def footer(self) -> str:
+        text = f"Refreshed {self.refreshed} repo(s)"
+        if self.partial:
+            unit = "file" if self.files_failed == 1 else "files"
+            text += f", partial {self.partial} ({self.files_failed} {unit} failed)"
+        if self.aborted:
+            text += f", failed {self.aborted}"
+        if self.skipped:
+            text += f", skipped {self.skipped} (missing directories)"
+        return text + "."
 
 
 def refresh_all_repos(
@@ -33,6 +50,7 @@ def refresh_all_repos(
     remove_repo: Optional[Callable[[str], int]] = None,
     lock: Optional[Callable[[str], ContextManager]] = None,
     full: bool = False,
+    meta=None,
     log: Optional[Callable[[str], None]] = None,
 ) -> RefreshSummary:
     """Re-index every registered repo, skipping those whose directory is gone.
@@ -64,7 +82,9 @@ def refresh_all_repos(
 
     for name, path in repos:
         repo_dir = Path(path)
-        if not repo_dir.exists():
+        if not repo_dir.is_dir():
+            if meta:
+                meta.skip_attempt(name, path)
             emit(
                 f"⚠ skipping {name}: directory not found at {path} "
                 f"(run 'devrag index remove-repo {name}' to drop it)"
@@ -74,14 +94,62 @@ def refresh_all_repos(
             continue
 
         with lock(name) if lock is not None else nullcontext():
-            if full and remove_repo is not None:
-                removed = remove_repo(name)
-                emit(f"Cleared {removed} chunks for '{name}'.")
-
-            emit(f"{'Re-indexing' if full else 'Refreshing'} {name} ({path})...")
-            index_repo(repo_dir, name, incremental)
-            if index_repo_docs is not None:
-                index_repo_docs(repo_dir, name, incremental)
-        summary.refreshed += 1
+            commit = head_commit(repo_dir) if meta else ""
+            if meta:
+                meta.begin_attempt(name, path)
+            failed = 0
+            try:
+                if full and remove_repo is not None:
+                    removed = remove_repo(name)
+                    emit(f"Cleared {removed} chunks for '{name}'.")
+                emit(f"{'Re-indexing' if full else 'Refreshing'} {name} ({path})...")
+                for stage in (index_repo, index_repo_docs):
+                    if stage is not None:
+                        stats = stage(repo_dir, name, incremental)
+                        failed += getattr(stats, "files_failed", 0)
+            except Exception as exc:
+                if meta:
+                    meta.finish_attempt(name, commit, failed, aborted=True)
+                summary.aborted += 1
+                emit(f"Failed to refresh {name}: {exc}")
+                continue
+            if meta:
+                meta.finish_attempt(name, commit, failed)
+            if failed:
+                summary.partial += 1
+                summary.files_failed += failed
+                unit = "file" if failed == 1 else "files"
+                emit(f"{name} partial ({failed} {unit} failed)")
+            else:
+                summary.refreshed += 1
 
     return summary
+
+
+def refresh_checkouts(repos, meta, code, docs, *, log, lock=None, full=False,
+                      clear_store=None, exclude_patterns=None):
+    """Share attempt tracking and output across direct indexing, refresh and reindex."""
+    from devrag.utils.formatters import format_index_stats, format_repo_doc_stats
+
+    def scan(path, name, incremental):
+        stats = code.scan(path, name, incremental)
+        log(format_index_stats(stats))
+        return stats
+
+    def scan_docs(path, name, incremental):
+        stats = docs.index_repo_docs(path, name, incremental, exclude_patterns=exclude_patterns)
+        log(format_repo_doc_stats(stats))
+        return stats
+
+    def clear(name):
+        ids = meta.repo_chunk_ids(name)
+        if ids:
+            clear_store.delete("code_chunks", ids)
+            clear_store.delete("documents", ids)
+        meta.remove_repo(name, keep_registry=True)
+        return len(ids)
+
+    return refresh_all_repos(
+        repos, meta=meta, index_repo=scan, index_repo_docs=scan_docs if docs else None,
+        remove_repo=clear if clear_store else None, lock=lock, full=full, log=log,
+    )

@@ -235,7 +235,6 @@ def index_repo(
     from devrag.ingest.doc_indexer import DocIndexer
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_index_stats, format_repo_doc_stats
     from devrag.utils.locks import repo_lock
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
@@ -247,16 +246,14 @@ def index_repo(
     repo_path = Path(path).resolve()
     repo_name = name or repo_path.name
     indexer = CodeIndexer(store, meta, embedder, sparse_encoder, config.code)
-    with repo_lock(repo_name):
-        stats = indexer.index_repo(repo_path, incremental=not full, repo_name=repo_name)
-        typer.echo(format_index_stats(stats))
-        if docs and config.code.index_docs:
-            doc_indexer = DocIndexer(store, meta, embedder, sparse_encoder, config)
-            doc_stats = doc_indexer.index_repo_docs(
-                repo_path, repo_name=repo_name, incremental=not full,
-                exclude_patterns=config.code.exclude_patterns,
-            )
-            typer.echo(format_repo_doc_stats(doc_stats))
+    from devrag.ingest.refresh import refresh_checkouts
+    doc_indexer = DocIndexer(store, meta, embedder, sparse_encoder, config) if docs and config.code.index_docs else None
+    summary = refresh_checkouts(
+        [(repo_name, str(repo_path))], meta, indexer, doc_indexer,
+        log=typer.echo, lock=repo_lock, full=full, exclude_patterns=config.code.exclude_patterns,
+    )
+    if summary.partial or summary.aborted or summary.skipped:
+        raise typer.Exit(1)
 
 
 @index_app.command("remove-repo")
@@ -271,11 +268,9 @@ def remove_repo(
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
     meta = MetadataDB(str(db_dir / "metadata.db"))
-    chunk_ids = meta._conn.execute(
-        "SELECT chunk_id FROM chunk_sources WHERE repo = ?", (name,)
-    ).fetchall()
+    chunk_ids = meta.repo_chunk_ids(name)
     if chunk_ids:
-        ids = [r[0] for r in chunk_ids]
+        ids = chunk_ids
         # chunk_sources holds both code and doc chunks for the repo; IDs are
         # disjoint across collections, so delete from both (absent IDs are no-ops).
         store.delete("code_chunks", ids)
@@ -324,58 +319,26 @@ def index_refresh(
         _refresh_repos([(name, dict(repos)[name])], meta, full, lock=None)
 
 
-def _refresh_repos(repos, meta, full, lock):
+def _refresh_repos(repos, meta, full, lock, *, store=None, reset=False):
     from devrag.config import load_config
     from devrag.ingest.code_indexer import CodeIndexer
     from devrag.ingest.doc_indexer import DocIndexer
-    from devrag.ingest.refresh import refresh_all_repos
+    from devrag.ingest.refresh import refresh_checkouts
     from devrag.stores.qdrant_store import QdrantStore
-    from devrag.utils.formatters import format_index_stats, format_repo_doc_stats
 
     config = load_config(project_dir=Path.cwd())
-    store = QdrantStore.from_config(config)
+    store = store or QdrantStore.from_config(config)
     embedder = _make_embedder(config)
-    sparse_encoder = _make_sparse_encoder(config)
-    indexer = CodeIndexer(store, meta, embedder, sparse_encoder, config.code)
-    doc_indexer = DocIndexer(store, meta, embedder, sparse_encoder, config)
-
-    def _index(repo_dir, name, incremental):
-        stats = indexer.index_repo(repo_dir, incremental=incremental, repo_name=name)
-        typer.echo(f"    {format_index_stats(stats)}")
-        return stats
-
-    def _index_docs(repo_dir, name, incremental):
-        doc_stats = doc_indexer.index_repo_docs(
-            repo_dir, repo_name=name, incremental=incremental,
-            exclude_patterns=config.code.exclude_patterns,
-        )
-        typer.echo(f"    {format_repo_doc_stats(doc_stats)}")
-        return doc_stats
-
-    def _remove(name):
-        chunk_ids = meta._conn.execute(
-            "SELECT chunk_id FROM chunk_sources WHERE repo = ?", (name,)
-        ).fetchall()
-        ids = [r[0] for r in chunk_ids]
-        if ids:
-            store.delete("code_chunks", ids)
-            store.delete("documents", ids)
-        meta.remove_repo(name)
-        return len(ids)
-
-    summary = refresh_all_repos(
-        repos,
-        index_repo=_index,
-        index_repo_docs=_index_docs if config.code.index_docs else None,
-        remove_repo=_remove,
-        lock=lock,
-        full=full,
-        log=typer.echo,
+    sparse = _make_sparse_encoder(config)
+    code = CodeIndexer(store, meta, embedder, sparse, config.code)
+    docs = DocIndexer(store, meta, embedder, sparse, config) if config.code.index_docs else None
+    summary = refresh_checkouts(
+        repos, meta, code, docs, lock=lock, full=full, log=typer.echo,
+        clear_store=None if reset else store, exclude_patterns=config.code.exclude_patterns,
     )
-    msg = f"Refreshed {summary.refreshed} repo(s)"
-    if summary.skipped:
-        msg += f", skipped {summary.skipped} (missing directories)"
-    typer.echo(msg + ".")
+    typer.echo(summary.footer())
+    if summary.partial or summary.aborted:
+        raise typer.Exit(1)
 
 
 def _hook_targets(path: str, all_repos: bool) -> list[tuple[str, Path]]:
@@ -895,25 +858,14 @@ def reindex(
 ):
     """Reset and re-index everything, or re-index a single repo by name."""
     from devrag.config import load_config
-    from devrag.ingest.code_indexer import CodeIndexer
-    from devrag.ingest.doc_indexer import DocIndexer
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_index_stats, format_repo_doc_stats
 
     if not all_collections and not name:
         typer.echo("Usage: devrag reindex --all | --name <repo>")
         raise typer.Exit(1)
 
-    def _reindex_repo_docs(doc_indexer, repo_dir, repo_name, config):
-        if not config.code.index_docs:
-            return
-        doc_stats = doc_indexer.index_repo_docs(
-            repo_dir, repo_name=repo_name, incremental=False,
-            exclude_patterns=config.code.exclude_patterns,
-        )
-        typer.echo(f"    {format_repo_doc_stats(doc_stats)}")
-
+    from devrag.utils.locks import repo_lock
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
@@ -930,29 +882,12 @@ def reindex(
             raise typer.Exit(1)
         repo_name, repo_path = match
         repo_dir = Path(repo_path)
-        if not repo_dir.exists():
+        if not repo_dir.is_dir():
+            meta.skip_attempt(repo_name, repo_path)
             typer.echo(f"Directory not found: {repo_path}")
             raise typer.Exit(1)
 
-        # Remove existing chunks and metadata for this repo (code + docs)
-        chunk_ids = meta._conn.execute(
-            "SELECT chunk_id FROM chunk_sources WHERE repo = ?", (name,)
-        ).fetchall()
-        if chunk_ids:
-            ids = [r[0] for r in chunk_ids]
-            store.delete("code_chunks", ids)
-            store.delete("documents", ids)
-        meta.remove_repo(name)
-        typer.echo(f"Cleared {len(chunk_ids)} chunks for '{name}'.")
-
-        # Re-index
-        embedder = _make_embedder(config)
-        sparse_encoder = _make_sparse_encoder(config)
-        indexer = CodeIndexer(store, meta, embedder, sparse_encoder, config.code)
-        typer.echo(f"Re-indexing {repo_name} ({repo_path})...")
-        stats = indexer.index_repo(repo_dir, incremental=False, repo_name=repo_name)
-        typer.echo(format_index_stats(stats))
-        _reindex_repo_docs(DocIndexer(store, meta, embedder, sparse_encoder, config), repo_dir, repo_name, config)
+        _refresh_repos([match], meta, True, repo_lock, store=store)
         return
 
     # --all: full reset
@@ -962,29 +897,13 @@ def reindex(
     repos = meta.get_all_repos()
 
     # Clear all metadata and vector collections
-    meta.reset_all()
+    meta.reset_all(keep_registry=True)
     for coll in ALL_COLLECTIONS:
         store.delete_collection(coll)
     typer.echo("Cleared all indexes and sync cursors.")
 
-    # Auto-reindex known code repos
     if repos:
-        embedder = _make_embedder(config)
-        sparse_encoder = _make_sparse_encoder(config)
-        indexer = CodeIndexer(store, meta, embedder, sparse_encoder, config.code)
-        doc_indexer = DocIndexer(store, meta, embedder, sparse_encoder, config)
-        total_chunks = 0
-        for repo_name, repo_path in repos:
-            repo_dir = Path(repo_path)
-            if not repo_dir.exists():
-                typer.echo(f"  Skipping {repo_name} ({repo_path}) — directory not found.")
-                continue
-            typer.echo(f"  Re-indexing {repo_name} ({repo_path})...")
-            stats = indexer.index_repo(repo_dir, incremental=False, repo_name=repo_name)
-            total_chunks += stats.chunks_created
-            typer.echo(f"    {format_index_stats(stats)}")
-            _reindex_repo_docs(doc_indexer, repo_dir, repo_name, config)
-        typer.echo(f"Re-indexed {len(repos)} code repo(s) ({total_chunks} chunks).")
+        _refresh_repos(repos, meta, True, repo_lock, store=store, reset=True)
     else:
         typer.echo("No code repos registered. Run 'devrag index repo .' to index code.")
 

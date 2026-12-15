@@ -183,3 +183,67 @@ def test_symbol_listing_marks_stale_locations(meta, root):
     out = format_symbols("x", results, freshness=check_freshness(results, meta, NOW))
     assert out.count(CHANGED) == 4
     assert out.endswith("*Index: api (first indexing not finished)*")
+
+
+def test_failed_code_does_not_advance_last_success(root, meta, vector_store, sparse_encoder):
+    from devrag.retrieve.freshness import describe_index
+    class Offline:
+        def embed(self, texts):
+            raise RuntimeError("offline")
+
+    first = _commit(root)
+    CodeIndexer(vector_store, meta, _Embedder(), sparse_encoder).index_repo(root)
+    previous = meta.get_repo_states()["api"]
+    (root / "a.py").write_text("x = 2")
+    second = _commit(root)
+    stats = CodeIndexer(vector_store, meta, Offline(), sparse_encoder).index_repo(root)
+    assert stats.files_failed == 1
+    state = meta.get_repo_states()["api"]
+    assert state.commit == first
+    assert state.last_indexed == previous.last_indexed
+    assert "partial (1 file failed)" in describe_index(state)
+    CodeIndexer(vector_store, meta, _Embedder(), sparse_encoder).index_repo(root)
+    state = meta.get_repo_states()["api"]
+    assert state.commit == second
+    assert "partial" not in describe_index(state)
+
+
+def test_docs_failure_on_first_refresh_then_code_only_retry(root, meta, vector_store, sparse_encoder):
+    from devrag.ingest.refresh import refresh_checkouts
+    from devrag.ingest.doc_indexer import DocIndexer
+    from devrag.retrieve.freshness import describe_index
+
+    class Offline:
+        def embed(self, texts):
+            raise RuntimeError("offline")
+
+    commit = _commit(root)
+    (root / "guide.md").write_text("hello")
+    code = CodeIndexer(vector_store, meta, _Embedder(), sparse_encoder)
+    docs = DocIndexer(vector_store, meta, Offline(), sparse_encoder)
+    repos = [("api", str(root))]
+    result = refresh_checkouts(repos, meta, code, docs, log=lambda line: None)
+    assert result.partial == 1
+    state = meta.get_repo_states()["api"]
+    assert state.commit == ""
+    assert state.last_indexed is None
+    assert "partial (1 file failed)" in describe_index(state)
+    assert result.footer() == "Refreshed 0 repo(s), partial 1 (1 file failed)."
+
+    result = refresh_checkouts(repos, meta, code, None, log=lambda line: None)
+    assert result.footer() == "Refreshed 1 repo(s)."
+    assert meta.get_repo_states()["api"].commit == commit
+
+
+def test_missing_checkout_records_skip_without_losing_success(root, meta, vector_store, sparse_encoder):
+    from devrag.ingest.refresh import refresh_checkouts
+    from devrag.retrieve.freshness import describe_index
+    commit = _commit(root)
+    code = CodeIndexer(vector_store, meta, _Embedder(), sparse_encoder)
+    code.index_repo(root)
+    root.rename(root.with_name("unmounted"))
+    result = refresh_checkouts([("api", str(root))], meta, code, None, log=lambda line: None)
+    state = meta.get_repo_states()["api"]
+    assert result.skipped == 1
+    assert state.commit == commit
+    assert "last attempt skipped" in describe_index(state)
