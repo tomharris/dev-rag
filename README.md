@@ -243,6 +243,12 @@ devrag index sessions --since 30d          # Override cursor
 devrag index sessions --logs-dir /custom/path
 ```
 
+CLI and MCP writers sharing a data directory run one at a time, including
+remote syncs and full resets. Writers take the index lock before any repository
+or source lock. Hooks reserve one pending slot per repository before waiting.
+MCP exposes `reindex_repo` and `remove_repo` in write mode only.
+
+
 `--since` takes a day count only — `90d`, `30d`, `180d`. Anything else (`90days`, `3w`, `6m`)
 is rejected with a usage error before any indexing work starts.
 

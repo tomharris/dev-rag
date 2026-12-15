@@ -142,14 +142,60 @@ def refresh_checkouts(repos, meta, code, docs, *, log, lock=None, full=False,
         return stats
 
     def clear(name):
-        ids = meta.repo_chunk_ids(name)
-        if ids:
-            clear_store.delete("code_chunks", ids)
-            clear_store.delete("documents", ids)
-        meta.remove_repo(name, keep_registry=True)
-        return len(ids)
+        return clear_checkout(clear_store, meta, name, keep_registry=True)
 
     return refresh_all_repos(
         repos, meta=meta, index_repo=scan, index_repo_docs=scan_docs if docs else None,
         remove_repo=clear if clear_store else None, lock=lock, full=full, log=log,
     )
+
+
+def clear_checkout(store, meta, name, *, keep_registry=False):
+    ids = meta.repo_chunk_ids(name)
+    if ids:
+        store.delete("code_chunks", ids)
+        store.delete("documents", ids)
+    meta.remove_repo(name, keep_registry=keep_registry)
+    return len(ids)
+
+
+def remove_checkout(store, meta, name):
+    from devrag.utils.locks import repo_lock
+
+    with repo_lock(name):
+        count = clear_checkout(store, meta, name)
+    return f"Removed repo '{name}' ({count} chunks deleted)."
+
+
+def registered_checkout(meta, name):
+    repos = dict(meta.get_all_repos())
+    if name not in repos:
+        raise ValueError(f"Repo '{name}' not found. Registered repos: {', '.join(repos) or '(none)'}")
+    path = repos[name]
+    if not Path(path).is_dir():
+        meta.skip_attempt(name, path)
+        raise ValueError(f"Directory not found: {path}")
+    return name, path
+
+
+class RepositoryService:
+    """Shared CLI and MCP operations within the writer lock."""
+
+    def __init__(self, store, meta, embedder, sparse, config):
+        from devrag.ingest.code_indexer import CodeIndexer
+        from devrag.ingest.doc_indexer import DocIndexer
+
+        self.store = store
+        self.meta = meta
+        self.code = CodeIndexer(store, meta, embedder, sparse, config.code)
+        self.docs = DocIndexer(store, meta, embedder, sparse, config) if config.code.index_docs else None
+        self.exclude = config.code.exclude_patterns
+
+    def run(self, repos, log, *, full=False, docs=True, clear=False, queued=False):
+        from devrag.utils.locks import repo_lock
+
+        return refresh_checkouts(
+            repos, self.meta, self.code, self.docs if docs else None, log=log,
+            lock=None if queued else repo_lock, full=full,
+            clear_store=self.store if clear else None, exclude_patterns=self.exclude,
+        )

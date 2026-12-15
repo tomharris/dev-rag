@@ -10,7 +10,7 @@ from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
 
 from devrag.config import DevragConfig, load_config
-from devrag.ingest.code_indexer import CodeIndexer
+from devrag.ingest.refresh import RepositoryService, registered_checkout, remove_checkout
 from devrag.ingest.doc_indexer import DocIndexer
 from devrag.ingest.embedder import OllamaEmbedder
 from devrag.ingest.issue_indexer import IssueIndexer
@@ -33,7 +33,7 @@ from devrag.stores.metadata_db import MetadataDB
 from devrag.utils.git import infer_repo
 from devrag.utils.http import resolve_verify
 from devrag.utils.formatters import format_chunk, format_doc_index_stats, format_issue_sync_stats, format_jira_sync_stats, format_pr_sync_stats, format_repo_map, format_search_results, format_session_sync_stats, format_slack_sync_stats, format_slite_sync_stats, format_symbols
-from devrag.utils.locks import repo_lock
+from devrag.utils.locks import serialized_write
 from devrag.utils.github import GitHubClient
 from devrag.utils.jira_client import JiraClient
 from devrag.utils.slack_client import SlackClient
@@ -275,6 +275,7 @@ def get_chunk(chunk_id: str, start_line: int = 0, max_tokens: int = 4000) -> str
 
 
 @mcp.tool
+@serialized_write
 def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_docs: bool = True) -> str:
     """Index a local code repository using AST-aware chunking.
 
@@ -296,35 +297,16 @@ def index_repo(path: str = ".", incremental: bool = True, name: str = "", with_d
     if not repo_path.exists():
         _get_metadata_db().skip_attempt(repo_name, str(repo_path))
         return f"Error: path '{path}' does not exist."
-    config = _get_config()
-    indexer = CodeIndexer(
-        store=_get_vector_store(),
-        meta=_get_metadata_db(),
-        embedder=_get_embedder(),
-        sparse_encoder=_get_sparse_encoder(),
-        config=config.code,
-    )
-    doc_indexer = None
-    if with_docs and config.code.index_docs:
-        doc_indexer = DocIndexer(
-            vector_store=_get_vector_store(),
-            metadata_db=_get_metadata_db(),
-            embedder=_get_embedder(),
-            sparse_encoder=_get_sparse_encoder(),
-            config=config,
-        )
-    from devrag.ingest.refresh import refresh_checkouts
     lines = []
-    summary = refresh_checkouts(
-        [(repo_name, str(repo_path))], _get_metadata_db(), indexer, doc_indexer,
-        log=lines.append, lock=repo_lock, full=not incremental,
-        exclude_patterns=config.code.exclude_patterns,
+    summary = _repositories().run(
+        [(repo_name, str(repo_path))], lines.append, full=not incremental, docs=with_docs,
     )
     lines.append(summary.footer())
     return "\n".join(lines)
 
 
 @mcp.tool
+@serialized_write
 def index_docs(path: str, glob: str = "**/*.md") -> str:
     """Index a directory of documents for search.
 
@@ -347,6 +329,7 @@ def index_docs(path: str, glob: str = "**/*.md") -> str:
 
 
 @mcp.tool
+@serialized_write
 def refresh(full: bool = False) -> str:
     """Refresh all registered code repos in place (incremental by default).
 
@@ -359,41 +342,46 @@ def refresh(full: bool = False) -> str:
         full: Force a clean per-repo rebuild (remove each repo's chunks, then
             re-index non-incrementally) instead of an incremental refresh.
     """
-    from devrag.ingest.refresh import refresh_checkouts
-
-    config = _get_config()
-    store = _get_vector_store()
-    meta = _get_metadata_db()
-    repos = meta.get_all_repos()
+    repos = _get_metadata_db().get_all_repos()
     if not repos:
         return "No code repos registered. Run index_repo to index code."
+    return _refresh_registered(repos, full)
 
-    code_indexer = CodeIndexer(
-        store=store,
-        meta=meta,
-        embedder=_get_embedder(),
-        sparse_encoder=_get_sparse_encoder(),
-        config=config.code,
-    )
-    doc_indexer = DocIndexer(
-        vector_store=store,
-        metadata_db=meta,
-        embedder=_get_embedder(),
-        sparse_encoder=_get_sparse_encoder(),
-        config=config,
-    )
-    lines: list[str] = []
 
-    summary = refresh_checkouts(
-        repos, meta, code_indexer, doc_indexer if config.code.index_docs else None,
-        log=lines.append, lock=repo_lock, full=full, clear_store=store,
-        exclude_patterns=config.code.exclude_patterns,
-    )
+def _repositories():
+    return RepositoryService(_get_vector_store(), _get_metadata_db(), _get_embedder(),
+                             _get_sparse_encoder(), _get_config())
+
+
+def _refresh_registered(repos, full):
+    lines = []
+    summary = _repositories().run(repos, lines.append, full=full, clear=True)
     lines.append(summary.footer())
     return "\n".join(lines)
 
 
 @mcp.tool
+@serialized_write
+def reindex_repo(name: str) -> str:
+    """Rebuild one registered repository, preserving external sources."""
+    try:
+        checkout = registered_checkout(_get_metadata_db(), name)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    return _refresh_registered([checkout], True)
+
+
+@mcp.tool
+@serialized_write
+def remove_repo(name: str) -> str:
+    """Remove a checkout from the index and registry."""
+    if not name:
+        return "Error: a repository name is required."
+    return remove_checkout(_get_vector_store(), _get_metadata_db(), name)
+
+
+@mcp.tool
+@serialized_write
 def sync_prs(repo: str, since_days: int | None = None) -> str:
     """Sync GitHub PRs for a repository.
 
@@ -424,6 +412,7 @@ def sync_prs(repo: str, since_days: int | None = None) -> str:
 
 
 @mcp.tool
+@serialized_write
 def sync_issues(repo: str, since_days: int = 90) -> str:
     """Sync GitHub issues for a repository.
 
@@ -452,6 +441,7 @@ def sync_issues(repo: str, since_days: int = 90) -> str:
 
 
 @mcp.tool
+@serialized_write
 def sync_jira(since_days: int = 90) -> str:
     """Sync Jira Cloud tickets based on configured JQL filter.
 
@@ -485,6 +475,7 @@ def sync_jira(since_days: int = 90) -> str:
 
 
 @mcp.tool
+@serialized_write
 def sync_slite(since_days: int = 90) -> str:
     """Sync Slite pages for the configured workspace.
 
@@ -515,6 +506,7 @@ def sync_slite(since_days: int = 90) -> str:
 
 
 @mcp.tool
+@serialized_write
 def sync_slack(since_days: int = 90) -> str:
     """Sync Slack conversations using browser session credentials (no app required).
 
@@ -557,6 +549,7 @@ def sync_slack(since_days: int = 90) -> str:
 
 
 @mcp.tool
+@serialized_write
 def sync_sessions(since_days: int = 0) -> str:
     """Sync local Claude Code JSONL session logs.
 
@@ -642,6 +635,8 @@ WRITE_TOOLS = (
     "index_repo",
     "index_docs",
     "refresh",
+    "reindex_repo",
+    "remove_repo",
     "sync_prs",
     "sync_issues",
     "sync_jira",
