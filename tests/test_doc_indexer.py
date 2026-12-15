@@ -1,3 +1,5 @@
+import hashlib
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 import pytest
@@ -237,3 +239,153 @@ def test_split_markdown_ignores_hash_comments_inside_code_fences():
 def test_split_markdown_unclosed_fence_swallows_rest():
     sections = split_markdown("# A\n```\n# not a heading\n")
     assert [s["section_path"] for s in sections] == ["A"]
+
+
+def test_matching_readmes_are_independent(tmp_dir, repo_doc_deps):
+    store, meta, *_ = repo_doc_deps
+    indexer = DocIndexer(*repo_doc_deps)
+    ids = {}
+    for name in ("alpha", "beta"):
+        root = tmp_dir / name
+        root.mkdir()
+        (root / "README.md").write_text(f"# Setup\n{name}")
+        assert indexer.index_repo_docs(root, name).files_indexed == 1
+        ids[name], = meta.get_chunks_for_file("README.md", repo=name)
+    assert ids["alpha"] != ids["beta"]
+    assert store.count("documents") == 2
+
+    (tmp_dir / "alpha/README.md").write_text("# Setup\nupdated")
+    indexer.index_repo_docs(tmp_dir / "alpha", "alpha")
+    for name, expected in (("alpha", "updated"), ("beta", "beta")):
+        assert meta.get_chunks_for_file("README.md", repo=name) == [ids[name]]
+        result = store.get_by_ids("documents", [ids[name]])
+        assert result.documents == [expected]
+        assert result.metadatas[0]["repo"] == name
+
+    (tmp_dir / "beta/README.md").unlink()
+    assert indexer.index_repo_docs(tmp_dir / "beta", "beta").files_removed == 1
+    assert not meta.get_chunks_for_file("README.md", repo="beta")
+    assert store.count("documents") == 1
+    assert store.get_by_ids("documents", [ids["alpha"]]).documents == ["updated"]
+
+
+def test_upgrade_colliding_readmes_resumes_per_file(tmp_dir, vector_store, sparse_encoder, monkeypatch):
+    db = str(tmp_dir / "legacy.db")
+    path = "README.md"
+    legacy = hashlib.sha256(b"doc:README.md:Setup:0").hexdigest()[:16]
+    with sqlite3.connect(db) as conn:
+        conn.execute("""CREATE TABLE file_hashes (
+            repo TEXT, file_path TEXT, hash TEXT, last_indexed TIMESTAMP,
+            PRIMARY KEY (repo, file_path))""")
+        for name in ("alpha", "beta"):
+            text = f"# Setup\n{name}"
+            conn.execute("INSERT INTO file_hashes VALUES (?, ?, ?, NULL)",
+                         (name, path, hashlib.sha256(text.encode()).hexdigest()))
+            if name == "beta":  # alpha's checkout is initially unavailable
+                (tmp_dir / name).mkdir()
+                (tmp_dir / name / path).write_text(text)
+
+    meta = MetadataDB(db)
+    store = vector_store
+    embedder = MagicMock()
+    embedder.embed.side_effect = lambda texts: [[0.1] * 768 for _ in texts]
+    # The last writer owns the only surviving mapping and point.
+    meta.set_chunk_source(legacy, path, 0, 0, repo="beta")
+    store.upsert("documents", [legacy], [[0.1] * 768], ["beta"],
+                 [{"repo": "beta", "file_path": path}])
+    meta.set_chunk_source("code", "main.py", 1, 2, repo="beta")
+    store.upsert("code_chunks", ["code"], [[0.1] * 768], ["code"], [{}])
+    standalone = tmp_dir / "standalone"
+    standalone.mkdir()
+    guide = standalone / "guide.md"
+    guide.write_text("# Setup\nstandalone")
+    original = hashlib.sha256(f"doc:{guide}:Setup:0".encode()).hexdigest()[:16]
+    indexer = DocIndexer(store, meta, embedder, sparse_encoder)
+    indexer.index_docs(standalone)
+    assert meta.get_chunks_for_file(str(guide)) == [original]
+
+    indexer.index_repo_docs(tmp_dir / "alpha", "alpha")
+    assert meta.get_file_hash(path, repo="alpha")
+    # Simulate an acknowledged upsert whose replacement isn't visible yet.
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "upsert", MagicMock())
+        assert indexer.index_repo_docs(tmp_dir / "beta", "beta").files_failed == 1
+    assert legacy in meta.get_chunks_for_file(path, repo="beta")
+    assert store.get_by_ids("documents", [legacy]).documents == ["beta"]
+    meta.close()
+
+    meta = MetadataDB(db)
+    indexer = DocIndexer(store, meta, embedder, sparse_encoder)
+    (tmp_dir / "alpha").mkdir()
+    (tmp_dir / "alpha" / path).write_text("# Setup\nalpha")
+    for name in ("beta", "alpha"):
+        assert indexer.index_repo_docs(tmp_dir / name, name).files_indexed == 1
+        current, = meta.get_chunks_for_file(path, repo=name)
+        assert current != legacy
+        assert store.get_by_ids("documents", [current]).documents == [name]
+        assert indexer.index_repo_docs(tmp_dir / name, name).files_skipped == 1
+    assert not store.get_by_ids("documents", [legacy]).ids
+    assert store.count("documents") == 3
+    assert store.get_by_ids("documents", [original]).documents == ["standalone"]
+    assert meta.get_chunks_for_file("main.py", repo="beta") == ["code"]
+    assert store.get_by_ids("code_chunks", ["code"]).documents == ["code"]
+    meta.close()
+
+
+def test_absolute_doc_migration_verifies_before_cleanup(tmp_dir, repo_doc_deps, monkeypatch):
+    store, meta, *_ = repo_doc_deps
+    root = tmp_dir / "repo"
+    root.mkdir()
+    path = root / "guide.md"
+    path.write_text("# Setup\nnew")
+    meta.set_file_hash(str(path), "legacy", repo="repo")
+    meta.set_chunk_source("old", str(path), 0, 0, repo="repo")
+    store.upsert("documents", ["old"], [[0.1] * 768], ["old"], [{"repo": "repo"}])
+    indexer = DocIndexer(*repo_doc_deps)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "upsert", MagicMock())
+        assert indexer.index_repo_docs(root, "repo").files_failed == 1
+    assert store.get_by_ids("documents", ["old"]).documents == ["old"]
+    assert meta.get_chunks_for_file(str(path), repo="repo") == ["old"]
+    assert indexer.index_repo_docs(root, "repo").files_indexed == 1
+    assert meta.get_file_hash(str(path), repo="repo") is None
+    assert not store.get_by_ids("documents", ["old"]).ids
+    ids = meta.get_chunks_for_file("guide.md", repo="repo")
+    assert store.get_by_ids("documents", ids).documents == ["new"]
+
+
+def test_repo_id_applies_to_all_split_chunks():
+    text = "# Guide\n" + ("one two three four five six seven eight\n\n" * 5)
+
+    def ids(repo):
+        return [c.id for c in chunk_document(text, "guide.md", max_tokens=5,
+                                             overlap_tokens=0, repo=repo)]
+
+    alpha = ids("alpha")
+    assert len(alpha) > 1
+    assert alpha == ids("alpha")
+    assert set(alpha).isdisjoint(ids("beta"))
+    assert set(alpha).isdisjoint(ids(""))
+
+
+def test_retry_after_interrupted_legacy_deletion(tmp_dir, repo_doc_deps, monkeypatch):
+    store, meta, *_ = repo_doc_deps
+    root = tmp_dir / "repo"
+    root.mkdir()
+    path = root / "guide.md"
+    path.write_text("# Setup\ncontent")
+    meta.set_file_hash(path.name, hashlib.sha256(path.read_bytes()).hexdigest(), repo="repo")
+    meta.set_chunk_source("legacy", path.name, 0, 0, repo="repo")
+    store.upsert("documents", ["legacy"], [[0.1] * 768], ["content"], [{"repo": "repo"}])
+    indexer = DocIndexer(*repo_doc_deps)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "delete", MagicMock(side_effect=RuntimeError("interrupted")))
+        assert indexer.index_repo_docs(root, "repo").files_failed == 1
+    assert store.count("documents") == 2
+    assert meta.get_chunks_for_file(path.name, repo="repo") == ["legacy"]
+
+    assert indexer.index_repo_docs(root, "repo").files_indexed == 1
+    assert store.count("documents") == 1
+    assert not store.get_by_ids("documents", ["legacy"]).ids
+    assert indexer.index_repo_docs(root, "repo").files_skipped == 1

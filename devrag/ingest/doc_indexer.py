@@ -9,6 +9,7 @@ from devrag.utils.git import relative_to_repo
 logger = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN = 4
+_REPO_DOC_ID_VERSION = 1
 DOC_EXTENSIONS: dict[str, str] = {
     ".md": "markdown", ".mdx": "markdown", ".txt": "text",
     ".rst": "rst", ".html": "html", ".adoc": "asciidoc",
@@ -71,12 +72,16 @@ def _split_plain_text(text: str) -> list[dict]:
     return sections
 
 
-def _make_doc_chunk_id(file_path: str, section_path: str, index: int) -> str:
+def _make_doc_chunk_id(file_path: str, section_path: str, index: int, repo: str = "") -> str:
     raw = f"doc:{file_path}:{section_path}:{index}"
+    if repo:
+        # NUL separates the namespace from paths and headings containing colons.
+        raw = f"repo-doc\0{repo}\0{raw}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def chunk_document(text: str, file_path: str, max_tokens: int = 512, overlap_tokens: int = 50) -> list[Chunk]:
+def chunk_document(text: str, file_path: str, max_tokens: int = 512, overlap_tokens: int = 50,
+                   *, repo: str = "") -> list[Chunk]:
     ext = Path(file_path).suffix.lower()
     language = DOC_EXTENSIONS.get(ext, "text")
     if language == "markdown":
@@ -98,8 +103,11 @@ def chunk_document(text: str, file_path: str, max_tokens: int = 512, overlap_tok
                 "chunk_type": "document",
                 "entity_name": section_path.split(" > ")[-1] if " > " in section_path else section_path}
 
+        if repo:
+            meta["repo"] = repo
+
         if len(content) <= max_chars:
-            chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index),
+            chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index, repo),
                                 text=content, metadata=meta))
             chunk_index += 1
         else:
@@ -110,7 +118,7 @@ def chunk_document(text: str, file_path: str, max_tokens: int = 512, overlap_tok
                 if len(para) > max_chars:
                     # Flush current accumulated text first
                     if current_text.strip():
-                        chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index),
+                        chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index, repo),
                                             text=current_text.strip(), metadata=meta.copy()))
                         chunk_index += 1
                         current_text = ""
@@ -119,7 +127,7 @@ def chunk_document(text: str, file_path: str, max_tokens: int = 512, overlap_tok
                     word_buf = ""
                     for word in words:
                         if len(word_buf) + len(word) + 1 > max_chars and word_buf:
-                            chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index),
+                            chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index, repo),
                                                 text=word_buf.strip(), metadata=meta.copy()))
                             chunk_index += 1
                             word_buf = word_buf[-overlap_chars:] + " " + word if overlap_chars else word
@@ -128,14 +136,14 @@ def chunk_document(text: str, file_path: str, max_tokens: int = 512, overlap_tok
                     if word_buf.strip():
                         current_text = word_buf
                 elif len(current_text) + len(para) + 2 > max_chars and current_text:
-                    chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index),
+                    chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index, repo),
                                         text=current_text.strip(), metadata=meta.copy()))
                     chunk_index += 1
                     current_text = current_text[-overlap_chars:] + "\n\n" + para if overlap_chars else para
                 else:
                     current_text = current_text + "\n\n" + para if current_text else para
             if current_text.strip():
-                chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index),
+                chunks.append(Chunk(id=_make_doc_chunk_id(file_path, section_path, chunk_index, repo),
                                     text=current_text.strip(), metadata=meta.copy()))
                 chunk_index += 1
     return chunks
@@ -155,6 +163,7 @@ class DocIndexer:
     def index_docs(self, docs_path: Path, glob_patterns: list[str] | None = None, incremental: bool = True) -> DocIndexStats:
         """Index a standalone directory of documents (repo-agnostic, glob-discovered)."""
         stats = DocIndexStats()
+        self.metadata_db.ensure_doc_id_version()
         if glob_patterns is None:
             glob_patterns = self.doc_config.glob_patterns
         files: list[Path] = []
@@ -192,6 +201,10 @@ class DocIndexer:
         from devrag.utils.git import discover_files
 
         stats = DocIndexStats()
+        if not repo_path.is_dir():
+            logger.warning("Skipping unavailable document checkout %s", repo_path)
+            return stats
+        self.metadata_db.ensure_doc_id_version()
         exclude = list(exclude_patterns or []) + _DEFAULT_EXCLUDE
         files = discover_files(repo_path, exclude_patterns=exclude)
         doc_files = [f for f in files if f.suffix.lower() in DOC_EXTENSIONS]
@@ -202,27 +215,32 @@ class DocIndexer:
         # Detect removed docs — scoped to this repo and to doc extensions only, so the
         # repo's code files (sharing the same repo namespace) are never deleted here.
         previously_indexed = set(self.metadata_db.get_indexed_files_for_repo(repo_name))
-        # As in CodeIndexer, this doubles as the migration for a repo indexed
-        # before paths were relative: old absolute paths are absent from
-        # `current_paths`, so their orphaned chunks are deleted here and the file
-        # is re-indexed below under its relative path.
         removed = {
             p for p in previously_indexed if Path(p).suffix.lower() in DOC_EXTENSIONS
         } - current_paths
+        # Pre-relative-path indexes need a verified rebuild too. Keep their
+        # absolute rows until the corresponding replacements are readable.
+        legacy_paths = {relative_to_repo(Path(p), repo_path) for p in removed if Path(p).is_absolute()}
+        for file_path in doc_files:
+            self._safe_index_doc_file(
+                file_path, repo=repo_name, incremental=incremental, stats=stats, base_path=repo_path,
+                legacy_path=bool(legacy_paths) and relative_to_repo(file_path, repo_path) in legacy_paths,
+            )
+
         for removed_path in removed:
+            if stats.files_failed and Path(removed_path).is_absolute():
+                continue
             old_chunk_ids = self.metadata_db.get_chunks_for_file(removed_path, repo=repo_name)
             if old_chunk_ids:
                 self.vector_store.delete("documents", old_chunk_ids)
             self.metadata_db.remove_file(removed_path, repo=repo_name)
             stats.files_removed += 1
 
-        for file_path in doc_files:
-            self._safe_index_doc_file(file_path, repo=repo_name, incremental=incremental,
-                                      stats=stats, base_path=repo_path)
         return stats
 
     def _safe_index_doc_file(self, file_path: Path, repo: str, incremental: bool,
-                             stats: DocIndexStats, base_path: Path | None = None) -> None:
+                             stats: DocIndexStats, base_path: Path | None = None,
+                             legacy_path: bool = False) -> None:
         """Index one doc file, isolating failures so one bad file can't abort the run.
 
         A single oversized/unembeddable file (e.g. an embed 400) is logged and
@@ -233,13 +251,14 @@ class DocIndexer:
         """
         try:
             self._index_doc_file(file_path, repo=repo, incremental=incremental, stats=stats,
-                                 base_path=base_path)
+                                 base_path=base_path, legacy_path=legacy_path)
         except Exception as exc:
             stats.files_failed += 1
             logger.warning("Failed to index doc %s: %s", file_path, exc)
 
     def _index_doc_file(self, file_path: Path, repo: str, incremental: bool,
-                        stats: DocIndexStats, base_path: Path | None = None) -> None:
+                        stats: DocIndexStats, base_path: Path | None = None,
+                        legacy_path: bool = False) -> None:
         """Index a single doc file into ``documents``, updating *stats* in place.
 
         Shared by ``index_docs`` (repo="") and ``index_repo_docs`` (repo=<name>).
@@ -248,42 +267,42 @@ class DocIndexer:
         to (*base_path* is None), so those keep an absolute path.
         """
         rel_path = relative_to_repo(file_path, base_path)
-        content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
-        if incremental:
-            stored_hash = self.metadata_db.get_file_hash(rel_path, repo=repo)
-            if stored_hash == content_hash:
-                stats.files_skipped += 1
-                return
-
-        # Drop old chunks for this file first (handles re-indexing of changed files).
-        old_chunk_ids = self.metadata_db.get_chunks_for_file(rel_path, repo=repo)
-        if old_chunk_ids:
-            self.vector_store.delete("documents", old_chunk_ids)
-            self.metadata_db.remove_file(rel_path, repo=repo)
-
-        text = file_path.read_text(errors="replace")
-        chunks = chunk_document(text=text, file_path=rel_path,
-                                 max_tokens=self.doc_config.chunk_max_tokens,
-                                 overlap_tokens=self.doc_config.chunk_overlap_tokens)
-        if not chunks:
-            # Record the hash so an empty file is skipped next run.
-            self.metadata_db.set_file_hash(rel_path, content_hash, repo=repo)
-            stats.files_indexed += 1
+        content = file_path.read_bytes()
+        content_hash = hashlib.sha256(content).hexdigest()
+        version = _REPO_DOC_ID_VERSION if repo else 0
+        state = self.metadata_db.get_doc_state(rel_path, repo)
+        if incremental and state == (content_hash, version):
+            stats.files_skipped += 1
             return
-        if repo:
-            for chunk in chunks:
-                chunk.metadata["repo"] = repo
-        texts = [c.text for c in chunks]
-        embeddings = self.embedder.embed(texts)
-        sparse_embeddings = self.sparse_encoder.encode(texts)
-        self.vector_store.upsert(collection="documents", ids=[c.id for c in chunks],
-                                  embeddings=embeddings, documents=texts,
-                                  metadatas=[c.metadata for c in chunks],
-                                  sparse_embeddings=sparse_embeddings, wait=False)
-        for chunk in chunks:
-            self.metadata_db.set_chunk_source(chunk.id, rel_path, 0, 0, repo=repo)
-        # Persist the hash only after a successful upsert, so a file that fails
-        # to embed is retried on the next run rather than marked done.
-        self.metadata_db.set_file_hash(rel_path, content_hash, repo=repo)
+
+        old_ids = self.metadata_db.get_chunks_for_file(rel_path, repo=repo)
+        migrating = legacy_path or (repo and state is not None and state[1] != version)
+        chunks = chunk_document(
+            text=content.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n"),
+            file_path=rel_path, repo=repo, max_tokens=self.doc_config.chunk_max_tokens,
+            overlap_tokens=self.doc_config.chunk_overlap_tokens,
+        )
+        ids = [c.id for c in chunks]
+        if chunks:
+            texts = [c.text for c in chunks]
+            self.vector_store.upsert(
+                collection="documents", ids=ids, embeddings=self.embedder.embed(texts),
+                documents=texts, metadatas=[c.metadata for c in chunks],
+                sparse_embeddings=self.sparse_encoder.encode(texts), wait=True,
+            )
+            if migrating:
+                # Keep the old mapping and version until the replacement is readable.
+                result = self.vector_store.get_by_ids("documents", ids)
+                stored = dict(zip(result.ids, result.documents, strict=True))
+                if stored != dict(zip(ids, texts, strict=True)) or any(
+                    md.get("repo") != repo or md.get("file_path") != rel_path
+                    for md in result.metadatas
+                ):
+                    raise RuntimeError("Could not verify migrated document chunks")
+
+        obsolete = set(old_ids).difference(ids)
+        if obsolete:
+            self.vector_store.delete("documents", sorted(obsolete))
+        self.metadata_db.replace_doc_metadata(rel_path, repo, content_hash, ids, version)
         stats.files_indexed += 1
         stats.chunks_created += len(chunks)

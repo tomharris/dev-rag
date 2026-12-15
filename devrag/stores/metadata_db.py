@@ -22,6 +22,24 @@ class MetadataDB:
         self._migrate_add_indexed_commit()
         self._create_tables()
 
+    def ensure_doc_id_version(self) -> None:
+        """Upgrade legacy stores on document indexing, leaving read-only searches alone."""
+        # A collision can leave a hash without any chunk mappings. Track the
+        # document ID upgrade on the hash row so those files are rebuilt too.
+        def versioned() -> bool:
+            return any(row[1] == "doc_id_version" for row in self._conn.execute(
+                "PRAGMA table_info(file_hashes)"
+            ))
+
+        if not versioned():
+            # Separate repos may start their first refresh concurrently.
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if not versioned():
+                    self._conn.execute(
+                        "ALTER TABLE file_hashes ADD COLUMN doc_id_version INTEGER NOT NULL DEFAULT 0"
+                    )
+
     def _migrate_add_indexed_commit(self) -> None:
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(code_repos)").fetchall()}
         if cols and "indexed_commit" not in cols:
@@ -54,6 +72,7 @@ class MetadataDB:
                 repo TEXT NOT NULL DEFAULT '',
                 file_path TEXT NOT NULL,
                 hash TEXT NOT NULL,
+                doc_id_version INTEGER NOT NULL DEFAULT 0,
                 last_indexed TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (repo, file_path)
             );
@@ -101,6 +120,7 @@ class MetadataDB:
                 repo TEXT NOT NULL DEFAULT '',
                 file_path TEXT NOT NULL,
                 hash TEXT NOT NULL,
+                doc_id_version INTEGER NOT NULL DEFAULT 0,
                 last_indexed TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (repo, file_path)
             );
@@ -282,6 +302,29 @@ class MetadataDB:
             (repo, file_path, hash_value),
         )
         self._conn.commit()
+
+    def get_doc_state(self, file_path: str, repo: str) -> tuple[str, int] | None:
+        return self._conn.execute(
+            "SELECT hash, doc_id_version FROM file_hashes WHERE repo = ? AND file_path = ?",
+            (repo, file_path),
+        ).fetchone()
+
+    def replace_doc_metadata(self, file_path: str, repo: str, content_hash: str,
+                             chunk_ids: list[str], id_version: int) -> None:
+        """Commit the new mappings and their ID version together after vector verification."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM chunk_sources WHERE repo = ? AND file_path = ?", (repo, file_path)
+            )
+            self._conn.executemany(
+                "INSERT INTO chunk_sources (chunk_id, repo, file_path, line_start, line_end) "
+                "VALUES (?, ?, ?, 0, 0)",
+                [(chunk_id, repo, file_path) for chunk_id in chunk_ids],
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO file_hashes (repo, file_path, hash, doc_id_version) "
+                "VALUES (?, ?, ?, ?)", (repo, file_path, content_hash, id_version),
+            )
 
     def remove_file(self, file_path: str, repo: str = "") -> None:
         self._conn.execute(
