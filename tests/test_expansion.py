@@ -136,3 +136,27 @@ def test_interleave_is_a_noop_without_expansion():
 
 
 
+
+
+def test_ambiguous_history_requires_mapping_in_both_directions(vector_store):
+    history = []
+    for owner in ("one", "two"):
+        meta = {"repo": "app", "repo_full": owner + "/app", "file_path": "src/auth.py",
+                "pr_number": 12}
+        history.append(SearchResult(owner, "diff", 0.9, meta))
+        vector_store.upsert("pr_diffs", [owner], [[0.1] * 768], ["diff"], [meta])
+    vector_store.upsert("code_chunks", ["c1"], [[0.1] * 768], ["code"], [_code().metadata])
+    assert expand_related(vector_store, [_code()]) == []
+    mapping = {"app": "one/app"}
+    assert [r.chunk_id for r in expand_related(vector_store, [_code()], github_repos=mapping)] == ["one"]
+    assert expand_related(vector_store, history[1:], github_repos=mapping) == []
+    assert [r.chunk_id for r in expand_related(vector_store, history[:1], github_repos=mapping)] == ["c1"]
+
+
+def test_same_number_under_distinct_owners_keeps_both():
+    from devrag.retrieve.hybrid_search import deduplicate_results
+
+    for key in ("pr_number", "issue_number"):
+        hits = [SearchResult(owner, "text", 0.9, {"repo": "app", "repo_full": owner + "/app", key: 1})
+                for owner in ("one", "two")]
+        assert [r.chunk_id for r in deduplicate_results(hits, 1)] == ["one", "two"]
