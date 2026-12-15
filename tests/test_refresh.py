@@ -169,3 +169,53 @@ def test_each_repo_is_indexed_under_its_own_lock(tmp_path):
         "lock alpha", "code alpha", "docs alpha", "unlock alpha",
         "lock beta", "code beta", "docs beta", "unlock beta",
     ]
+
+
+def test_partial_and_skipped_repos_do_not_count_as_complete(tmp_path):
+    from devrag.types import IndexStats, DocIndexStats
+    repos = [_existing(tmp_path, name) for name in ("code", "docs", "healthy")]
+    repos.append(("offline", str(tmp_path / "offline")))
+    summary = refresh_all_repos(
+        repos,
+        index_repo=lambda path, name, inc: IndexStats(files_failed=2 if name == "code" else 0),
+        index_repo_docs=lambda path, name, inc: DocIndexStats(files_failed=1 if name == "docs" else 0),
+    )
+    assert summary.refreshed == 1
+    assert summary.partial == 2
+    assert summary.files_failed == 3
+    assert summary.skipped == 1
+
+
+def test_cli_and_mcp_report_same_partial_docs(tmp_path, monkeypatch, vector_store, sparse_encoder):
+    from typer.testing import CliRunner
+    from devrag import cli, mcp_server
+    from devrag.stores.metadata_db import MetadataDB
+
+    class Offline:
+        def embed(self, texts):
+            raise RuntimeError("offline")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "README.md").write_text("example")
+    meta = MetadataDB(str(tmp_path / ".local/share/devrag/metadata.db"))
+    meta.register_repo("project", str(root))
+    monkeypatch.setattr(cli, "_make_embedder", lambda config: Offline())
+    monkeypatch.setattr(cli, "_make_sparse_encoder", lambda config: sparse_encoder)
+    monkeypatch.setattr(mcp_server.QdrantStore, "from_config", lambda config: vector_store)
+    monkeypatch.setattr(mcp_server, "_metadata_db", meta)
+    monkeypatch.setattr(mcp_server, "_vector_store", vector_store)
+    monkeypatch.setattr(mcp_server, "_sparse_encoder", sparse_encoder)
+    monkeypatch.setattr(mcp_server, "_embedder", Offline())
+    monkeypatch.setattr(mcp_server, "_config", None)
+    runner = CliRunner()
+    result = runner.invoke(cli.app, ["index", "refresh"])
+    assert result.exit_code == 1
+    expected = "Refreshed 0 repo(s), partial 1 (1 file failed)."
+    assert result.stdout.rstrip().endswith(expected)
+    assert mcp_server.refresh().endswith(expected)
+    assert "partial (1 file failed)" in mcp_server.status()
+    assert "partial (1 file failed)" in runner.invoke(cli.app, ["status"]).stdout
+    meta.close()

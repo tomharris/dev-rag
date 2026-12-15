@@ -165,6 +165,12 @@ are marked, and output ends with the indexed commit and age per repo:
 *Index: dev-rag @ 10506ca, 2h ago, HEAD is now abc1234*
 ```
 
+The commit and age show the last successful run of all enabled stages.
+A partial run reports failed files and leaves that commit unchanged.
+`devrag status` and search results flag partial, failed, skipped or unfinished
+attempts. Refresh continues to later repos. The CLI exits with status 1
+after partial or failed runs. Fix the error and rerun `devrag index refresh`.
+
 `devrag hooks install` keeps the index current. Hook output goes to
 `~/.local/share/devrag/refresh-hook.log`. Existing shell hooks keep working;
 repos using `core.hooksPath` outside `.git` (husky) are skipped. Hooks need a

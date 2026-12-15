@@ -1243,11 +1243,22 @@ class CodeIndexer:
 
         if not repo_path.is_dir():
             raise FileNotFoundError(repo_path)
-        self._meta.register_repo(repo_name, str(repo_path))
+        self._meta.begin_attempt(repo_name, str(repo_path))
+        commit = head_commit(repo_path)
+        try:
+            stats = self.scan(repo_path, repo_name, incremental)
+        except Exception:
+            self._meta.finish_attempt(repo_name, commit, 0, aborted=True)
+            raise
+        self._meta.finish_attempt(repo_name, commit, stats.files_failed)
+        return stats
+
+    def scan(self, repo_path: Path, repo_name: str, incremental: bool) -> IndexStats:
+        """Index code within a caller-managed repository attempt."""
+        if not repo_path.is_dir():
+            raise FileNotFoundError(repo_path)
         self._meta.ensure_doc_id_version()
         pending = self._meta.pending_keys(_COLLECTION, repo_name)
-        # Read before the scan: a commit made during it may not be fully indexed.
-        commit = head_commit(repo_path)
 
         stats = IndexStats()
         exclude = list(self._config.exclude_patterns) + _DEFAULT_EXCLUDE
@@ -1332,7 +1343,6 @@ class CodeIndexer:
                 stats.files_failed += 1
                 logger.warning("Failed to index %s: %s", file_path, exc)
 
-        self._meta.mark_repo_indexed(repo_name, commit)
         return stats
 
     # ------------------------------------------------------------------

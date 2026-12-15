@@ -13,7 +13,10 @@ from pathlib import Path
 class RepoState:
     path: str
     commit: str  # "" when unknown or not a git checkout
-    last_indexed: str | None  # UTC; None until the first run finishes
+    last_indexed: str | None
+    attempted_at: str | None = None
+    outcome: str = ""
+    files_failed: int = 0
 
 
 class MetadataDB:
@@ -250,40 +253,91 @@ class MetadataDB:
         )
         self._conn.commit()
 
-    def mark_repo_indexed(self, repo: str, commit: str) -> None:
+    def _ensure_attempts(self):
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS repo_attempts (
+            repo TEXT PRIMARY KEY, attempted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            outcome TEXT NOT NULL, files_failed INTEGER DEFAULT 0)""")
+
+    def skip_attempt(self, repo: str):
+        self._ensure_attempts()
         self._conn.execute(
-            "UPDATE code_repos SET last_indexed = CURRENT_TIMESTAMP, indexed_commit = ? "
-            "WHERE repo = ?",
-            (commit, repo),
+            "INSERT OR REPLACE INTO repo_attempts(repo, outcome) "
+            "SELECT repo, 'skipped' FROM code_repos WHERE repo=?", (repo,)
         )
         self._conn.commit()
+
+    def begin_attempt(self, repo: str, path: str):
+        self.register_repo(repo, path)
+        self._ensure_attempts()
+        self._conn.execute(
+            "INSERT OR REPLACE INTO repo_attempts(repo, outcome) VALUES (?, 'unfinished')", (repo,)
+        )
+        self._conn.commit()
+
+    def finish_attempt(self, repo: str, commit: str, failures: int, *, aborted=False):
+        outcome = "failed" if aborted else "partial" if failures else "complete"
+        with self._write_transaction() as conn:
+            conn.execute("UPDATE repo_attempts SET outcome=?, files_failed=? WHERE repo=?",
+                         (outcome, failures, repo))
+            if outcome == "complete":
+                conn.execute(
+                    "UPDATE code_repos SET last_indexed=CURRENT_TIMESTAMP, indexed_commit=? WHERE repo=?",
+                    (commit, repo),
+                )
 
     def get_repo_states(self) -> dict[str, RepoState]:
         rows = self._conn.execute(
             "SELECT repo, repo_path, indexed_commit, last_indexed FROM code_repos"
-        ).fetchall()
-        return {r[0]: RepoState(path=r[1], commit=r[2], last_indexed=r[3]) for r in rows}
+        )
+        states = {r[0]: RepoState(*r[1:]) for r in rows}
+        if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='repo_attempts'").fetchone():
+            for repo, at, outcome, failed in self._conn.execute(
+                "SELECT repo, attempted_at, outcome, files_failed FROM repo_attempts"
+            ):
+                if repo in states:
+                    state = states[repo]
+                    state.attempted_at, state.outcome, state.files_failed = at, outcome, failed
+        return states
 
     def get_all_repos(self) -> list[tuple[str, str]]:
         rows = self._conn.execute("SELECT repo, repo_path FROM code_repos").fetchall()
         return [(r[0], r[1]) for r in rows]
 
-    def remove_repo(self, repo: str) -> None:
+    def repo_chunk_ids(self, repo):
+        self.ensure_replacements()
+        ids = {row[0] for row in self._conn.execute(
+            "SELECT chunk_id FROM chunk_sources WHERE repo=?", (repo,)
+        )}
+        for row in self._conn.execute(
+            "SELECT previous, desired FROM pending_replacements "
+            "WHERE scope=? AND kind IN ('documents','code_chunks')", (repo,)
+        ):
+            for snapshot in row:
+                for chunks in json.loads(snapshot).values():
+                    ids.update(chunks)
+        return sorted(ids)
+
+    def remove_repo(self, repo: str, *, keep_registry=False) -> None:
         self.ensure_replacements()
         self._conn.execute("DELETE FROM pending_replacements WHERE scope=? AND kind IN ('documents','code_chunks')", (repo,))
         self._conn.execute("DELETE FROM chunk_sources WHERE repo = ?", (repo,))
         self._conn.execute("DELETE FROM file_hashes WHERE repo = ?", (repo,))
-        self._conn.execute("DELETE FROM code_repos WHERE repo = ?", (repo,))
+        if not keep_registry:
+            self._ensure_attempts()
+            self._conn.execute("DELETE FROM repo_attempts WHERE repo=?", (repo,))
+            self._conn.execute("DELETE FROM code_repos WHERE repo = ?", (repo,))
         self._conn.commit()
 
-    def reset_all(self) -> None:
+    def reset_all(self, *, keep_registry=False) -> None:
         """Clear all index state: chunks, cursors, file hashes, repos. Preserves query_metrics."""
+        if not keep_registry:
+            self._ensure_attempts()
+            self._conn.executescript("DELETE FROM repo_attempts; DELETE FROM code_repos;")
         self.ensure_replacements()
         self._conn.executescript("""
             DELETE FROM pending_replacements;
             DELETE FROM chunk_sources;
             DELETE FROM file_hashes;
-            DELETE FROM code_repos;
             DELETE FROM pr_sync_cursors;
             DELETE FROM pr_chunk_sources;
             DELETE FROM issue_sync_cursors;

@@ -49,6 +49,16 @@ def check_freshness(results: list[SearchResult], meta, now: datetime | None = No
 
 def describe_index(state, now: datetime | None = None) -> str:
     """Describe how current a repo's index is: ``@ 10506ca, 2h ago``."""
+    current = _last_success(state, now)
+    if state.outcome == "partial":
+        unit = "file" if state.files_failed == 1 else "files"
+        return f"{current}, partial ({state.files_failed} {unit} failed)"
+    if state.outcome in ("unfinished", "failed", "skipped"):
+        return f"{current}, last attempt {state.outcome}"
+    return current
+
+
+def _last_success(state, now):
     if not state.last_indexed:
         return "(first indexing not finished)"
     age = _age(state.last_indexed, now or datetime.now(timezone.utc))
