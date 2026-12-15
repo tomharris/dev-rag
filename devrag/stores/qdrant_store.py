@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
     BinaryQuantization, BinaryQuantizationConfig, Distance, FieldCondition,
     Filter, FusionQuery, Fusion, MatchValue, Modifier, PayloadSchemaType,
@@ -24,6 +25,7 @@ _UPSERT_BATCH_SIZE = 32
 
 PAYLOAD_INDEX_FIELDS: dict[str, PayloadSchemaType] = {
     "repo": PayloadSchemaType.KEYWORD,
+    "repo_full": PayloadSchemaType.KEYWORD,
     "file_path": PayloadSchemaType.KEYWORD,
     "pr_number": PayloadSchemaType.INTEGER,
     "issue_number": PayloadSchemaType.INTEGER,
@@ -262,6 +264,35 @@ class QdrantStore:
             return 0
         result = self._client.count(collection_name=collection, exact=True)
         return result.count
+
+    def github_slugs(self, repo: str) -> set[str]:
+        """Two distinct slugs suffice to rule out a bare-name join."""
+        slugs = set()
+        for name in ("pr_diffs", "pr_discussions", "issue_descriptions", "issue_discussions"):
+            if not self._client.collection_exists(name):
+                continue
+            where = self._build_filter({"repo": repo})
+            try:
+                result = self._client.facet(
+                    collection_name=name, key="repo_full", facet_filter=where, limit=2, exact=True,
+                )
+                slugs.update(hit.value for hit in result.hits)
+            except UnexpectedResponse as exc:
+                if exc.status_code != 400:
+                    raise
+                # Older collections lack the keyword index required by facets.
+                offset = None
+                while True:
+                    points, offset = self._client.scroll(
+                        collection_name=name, scroll_filter=where, limit=256, offset=offset,
+                        with_payload=["repo_full"], with_vectors=False,
+                    )
+                    slugs.update(p.payload["repo_full"] for p in points if p.payload.get("repo_full"))
+                    if offset is None or len(slugs) > 1:
+                        break
+            if len(slugs) > 1:
+                break
+        return slugs
 
     def ids_for_source(self, collection: str, where: dict) -> list[str]:
         """Read every matching ID, including points missing from SQLite."""

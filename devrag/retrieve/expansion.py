@@ -54,6 +54,7 @@ def expand_related(
     top_n: int = 5,
     per_anchor: int = 2,
     max_total: int = 10,
+    github_repos: dict[str, str] | None = None,
 ) -> list[SearchResult]:
     """Return extra candidates joined by file path to the top *top_n* results.
 
@@ -78,13 +79,41 @@ def expand_related(
     if not anchors:
         return []
 
+    mapping = github_repos or {}
+    owners = {}
+    for anchor, (repo, _, collections) in anchors:
+        if collections == PR_COLLECTIONS and repo in mapping:
+            continue
+        if repo in owners:
+            continue
+        try:
+            owners[repo] = set(store.github_slugs(repo))
+        except Exception:
+            logger.warning("Cannot disambiguate GitHub history for %s", repo, exc_info=True)
+            owners[repo] = None
+
     def _fetch(job):
-        _, (repo, file_path, collections) = job
+        anchor, (repo, file_path, collections) = job
+        slugs = owners.get(repo)
+        if collections == PR_COLLECTIONS and repo in mapping:
+            identity = {"repo_full": mapping[repo]}
+        elif collections == (CODE_COLLECTION,) and (slug := anchor.metadata.get("repo_full")):
+            matches = [name for name, full in mapping.items() if full == slug]
+            if len(matches) == 1:
+                identity = {"repo": matches[0]}
+            elif matches or repo in mapping or slugs is None or len(slugs | {slug}) > 1:
+                return []
+            else:
+                identity = {"repo": repo}
+        elif slugs is None or len(slugs) > 1 or repo in mapping:
+            return []
+        else:
+            identity = {"repo": repo}
         hits = []
         for collection in collections:
             try:
                 hits.append(store.fetch_by_filter(
-                    collection, {"repo": repo, "file_path": file_path}, limit=per_anchor,
+                    collection, {**identity, "file_path": file_path}, limit=per_anchor,
                 ))
             except Exception:
                 logger.debug("expansion lookup failed for %s/%s in %s",

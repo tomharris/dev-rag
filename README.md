@@ -819,3 +819,19 @@ SKIP_INTEGRATION=0 uv run pytest tests/test_integration.py -v
 ## License
 
 MIT
+
+### GitHub checkout mapping
+
+In `~/.config/devrag/devrag.yaml`, map registered checkout names to GitHub slugs.
+
+```yaml
+retrieval:
+  github_repos:
+    app: one/app
+    second-checkout: two/app
+```
+
+Expansion uses the mapping in both directions. Unmapped bare names still work
+when only one owner is known. Ambiguous names skip expansion. Sync each slug
+to migrate old slug-valued payloads. Reingest bare-only history from its
+original GitHub repository to recover missing owner information.

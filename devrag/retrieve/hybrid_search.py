@@ -26,9 +26,9 @@ def deduplicate_results(results: list[SearchResult], max_per_source: int = 2) ->
 def _source_key(metadata: dict) -> str:
     """Derive a grouping key from chunk metadata."""
     if "pr_number" in metadata:
-        return f"pr:{metadata.get('repo', '')}:{metadata['pr_number']}"
+        return f"pr:{(metadata.get('repo_full') or metadata.get('repo', ''))}:{metadata['pr_number']}"
     if "issue_number" in metadata:
-        return f"issue:{metadata.get('repo', '')}:{metadata['issue_number']}"
+        return f"issue:{(metadata.get('repo_full') or metadata.get('repo', ''))}:{metadata['issue_number']}"
     if "ticket_key" in metadata:
         return f"jira:{metadata['ticket_key']}"
     if "page_id" in metadata:
@@ -183,6 +183,7 @@ def search_rank_dedupe(hybrid, reranker, query, collections, where, config, fina
         expand_started = time.perf_counter()
         extra = expand_related(
             hybrid.vector_store, candidates,
+            github_repos=config.retrieval.github_repos,
             top_n=config.retrieval.expand_top_n,
             per_anchor=config.retrieval.expand_per_anchor,
             max_total=config.retrieval.expand_max_total,

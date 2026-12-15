@@ -75,6 +75,7 @@ class RetrievalConfig:
     # "why did X change" (R@5 0.688 -> 0.953) and a loss on "how does X work"
     # (R@5 0.669 -> 0.544), because expanded chunks consume final_k slots —
     # "auto" is what separates the two. See evals/README.md for the matrix.
+    github_repos: dict[str, str] = field(default_factory=dict)
     expand_related: str = "auto"
     expand_top_n: int = 5      # how many top candidates to expand from
     expand_per_anchor: int = 2  # max related chunks per anchor
