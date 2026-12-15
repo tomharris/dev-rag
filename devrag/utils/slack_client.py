@@ -102,8 +102,10 @@ class SlackClient:
             if cursor:
                 page_params["cursor"] = cursor
             body = self._call(endpoint, page_params)
-            yield from body.get(key, [])
             cursor = body.get("response_metadata", {}).get("next_cursor", "")
+            if not isinstance(body.get(key), list) or (body.get("has_more") and not cursor):
+                raise SlackError(f"Incomplete {endpoint} response")
+            yield from body[key]
             if not cursor:
                 break
 
