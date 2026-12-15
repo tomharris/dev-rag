@@ -5,6 +5,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 
+from devrag.ingest.replacement import ReplacementWriter, Source
 from devrag.types import Chunk, JiraSyncStats
 from devrag.utils.jira_client import JiraClient
 
@@ -123,17 +124,16 @@ class JiraIndexer:
                  chunk_max_tokens: int = 512) -> None:
         self.vector_store = vector_store
         self.metadata_db = metadata_db
-        self.embedder = embedder
-        self.sparse_encoder = sparse_encoder
+        self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.jira = jira_client
         self.chunk_max_tokens = chunk_max_tokens
 
-    def sync(self, instance_url: str, jql: str, since_days: int = 90) -> JiraSyncStats:
+    def sync(self, instance_url: str, jql: str, since_days: int = 90, *, repair: bool = False) -> JiraSyncStats:
         stats = JiraSyncStats()
         cursor_key = _make_cursor_key(instance_url, jql)
         cursor = self.metadata_db.get_jira_sync_cursor(cursor_key)
 
-        if cursor:
+        if cursor and not repair:
             # Stale cursors from pre-fix versions may be in ISO format; normalize defensively.
             cursor_date = cursor if "T" not in cursor else _iso_to_jql_datetime(cursor)
         else:
@@ -149,42 +149,21 @@ class JiraIndexer:
             updated_at_iso = issue.get("fields", {}).get("updated", "")
             updated_at = _iso_to_jql_datetime(updated_at_iso) if updated_at_iso else ""
 
-            self.metadata_db.delete_chunks_for_jira_ticket(instance_url, key)
+            # Search can embed a partial page of comments. Never prune from a partial set.
+            fields = issue["fields"]
+            page = fields.get("comment") or {}
+            comments = page.get("comments")
+            if comments is None or page.get("startAt", 0) or len(comments) != page.get("total", len(comments)):
+                issue = {**issue, "fields": {**fields, "comment": {"comments": self.jira.get_comments(key)}}}
             chunks = chunk_jira_ticket(issue, instance_url, max_tokens=self.chunk_max_tokens)
-            if not chunks:
-                stats.tickets_indexed += 1
-                continue
-
-            texts = [c.text for c in chunks]
-            embeddings = self.embedder.embed(texts)
-            sparse_embeddings = self.sparse_encoder.encode(texts)
-            embed_map = {c.id: embeddings[i] for i, c in enumerate(chunks)}
-            sparse_map = {c.id: sparse_embeddings[i] for i, c in enumerate(chunks)}
-
-            desc_chunks = [c for c in chunks if c.metadata["chunk_type"] == "description"]
-            discussion_chunks = [c for c in chunks if c.metadata["chunk_type"] == "comment"]
-
-            if desc_chunks:
-                self.vector_store.upsert(
-                    collection="jira_descriptions", ids=[c.id for c in desc_chunks],
-                    embeddings=[embed_map[c.id] for c in desc_chunks],
-                    documents=[c.text for c in desc_chunks],
-                    metadatas=[c.metadata for c in desc_chunks],
-                    sparse_embeddings=[sparse_map[c.id] for c in desc_chunks],
-                    wait=False,
-                )
-            if discussion_chunks:
-                self.vector_store.upsert(
-                    collection="jira_discussions", ids=[c.id for c in discussion_chunks],
-                    embeddings=[embed_map[c.id] for c in discussion_chunks],
-                    documents=[c.text for c in discussion_chunks],
-                    metadatas=[c.metadata for c in discussion_chunks],
-                    sparse_embeddings=[sparse_map[c.id] for c in discussion_chunks],
-                    wait=False,
-                )
-
-            chunk_sources = [(c.id, instance_url, key) for c in chunks]
-            self.metadata_db.set_jira_chunk_sources_batch(chunk_sources)
+            self.writer.remote(
+                Source("jira", instance_url, key),
+                {
+                    "jira_descriptions": [c for c in chunks if c.metadata["chunk_type"] == "description"],
+                    "jira_discussions": [c for c in chunks if c.metadata["chunk_type"] == "comment"],
+                },
+                {"jira_instance": instance_url, "ticket_key": key},
+            )
 
             # Track latest updated timestamp for cursor
             if updated_at and updated_at > latest_updated:
@@ -194,5 +173,6 @@ class JiraIndexer:
             stats.chunks_created += len(chunks)
 
         # Store cursor as Jira datetime format for next sync
-        self.metadata_db.set_jira_sync_cursor(cursor_key, latest_updated)
+        if not repair:
+            self.metadata_db.set_jira_sync_cursor(cursor_key, latest_updated)
         return stats

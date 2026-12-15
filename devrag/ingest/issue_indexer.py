@@ -2,6 +2,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
+from devrag.ingest.replacement import ReplacementWriter, Source
 from devrag.types import Chunk, IssueSyncStats
 from devrag.utils.github import GitHubClient, bare_repo_name
 
@@ -82,19 +83,18 @@ class IssueIndexer:
                  exclude_labels: list[str] | None = None) -> None:
         self.vector_store = vector_store
         self.metadata_db = metadata_db
-        self.embedder = embedder
-        self.sparse_encoder = sparse_encoder
+        self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.github = github_client
         self.chunk_max_tokens = chunk_max_tokens
         self.include_labels = set(include_labels) if include_labels else set()
         self.exclude_labels = set(exclude_labels) if exclude_labels else set()
 
-    def sync(self, repo: str, since_days: int = 90) -> IssueSyncStats:
+    def sync(self, repo: str, since_days: int = 90, *, repair: bool = False) -> IssueSyncStats:
         stats = IssueSyncStats()
         # Idempotent; see devrag/ingest/migrations.py.
         backfill_bare_repo_name(self.vector_store, ["issue_descriptions", "issue_discussions"], repo)
         cursor = self.metadata_db.get_issue_sync_cursor(repo)
-        if cursor:
+        if cursor and not repair:
             since_date = cursor
         else:
             since_dt = datetime.now(timezone.utc) - timedelta(days=since_days)
@@ -126,46 +126,21 @@ class IssueIndexer:
             if updated_at and updated_at > latest_updated:
                 latest_updated = updated_at
 
-            self.metadata_db.delete_chunks_for_issue(repo, issue["number"])
             comments = self.github.get_issue_comments(repo, issue["number"])
             chunks = chunk_issue(issue, comments, repo=repo, max_tokens=self.chunk_max_tokens)
-            if not chunks:
-                stats.issues_indexed += 1
-                continue
-
-            texts = [c.text for c in chunks]
-            embeddings = self.embedder.embed(texts)
-            sparse_embeddings = self.sparse_encoder.encode(texts)
-            embed_map = {c.id: embeddings[i] for i, c in enumerate(chunks)}
-            sparse_map = {c.id: sparse_embeddings[i] for i, c in enumerate(chunks)}
-
-            desc_chunks = [c for c in chunks if c.metadata["chunk_type"] == "description"]
-            discussion_chunks = [c for c in chunks if c.metadata["chunk_type"] == "comment"]
-
-            if desc_chunks:
-                self.vector_store.upsert(
-                    collection="issue_descriptions", ids=[c.id for c in desc_chunks],
-                    embeddings=[embed_map[c.id] for c in desc_chunks],
-                    documents=[c.text for c in desc_chunks],
-                    metadatas=[c.metadata for c in desc_chunks],
-                    sparse_embeddings=[sparse_map[c.id] for c in desc_chunks],
-                    wait=False,
-                )
-            if discussion_chunks:
-                self.vector_store.upsert(
-                    collection="issue_discussions", ids=[c.id for c in discussion_chunks],
-                    embeddings=[embed_map[c.id] for c in discussion_chunks],
-                    documents=[c.text for c in discussion_chunks],
-                    metadatas=[c.metadata for c in discussion_chunks],
-                    sparse_embeddings=[sparse_map[c.id] for c in discussion_chunks],
-                    wait=False,
-                )
-
-            chunk_sources = [(c.id, repo, issue["number"]) for c in chunks]
-            self.metadata_db.set_issue_chunk_sources_batch(chunk_sources)
-
+            self.writer.remote(
+                Source("issue", repo, str(issue["number"])),
+                {
+                    "issue_descriptions": [c for c in chunks if c.metadata["chunk_type"] == "description"],
+                    "issue_discussions": [c for c in chunks if c.metadata["chunk_type"] == "comment"],
+                },
+                {"repo_full": repo, "issue_number": issue["number"]},
+            )
             stats.issues_indexed += 1
             stats.chunks_created += len(chunks)
 
-        self.metadata_db.set_issue_sync_cursor(repo, latest_updated)
+        if not repair:
+            if self.metadata_db.pending_keys("issue", repo):
+                raise RuntimeError("Incomplete issue replacement. Retry with --repair and a wider --since.")
+            self.metadata_db.set_issue_sync_cursor(repo, latest_updated)
         return stats

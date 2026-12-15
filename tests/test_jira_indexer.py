@@ -311,3 +311,35 @@ def test_jira_indexer_stored_cursor_is_valid_jql_format(tmp_dir, sparse_encoder,
     assert 'updated >= "2026/03/02 12:00"' in effective_jql
     # Must NOT contain ISO markers
     assert "T" not in effective_jql.split("updated >=")[1].split('"')[1]
+
+
+def test_jira_repair_after_partial_page(tmp_dir, vector_store, sparse_encoder, frozen_now):
+    import pytest
+    from devrag.stores.metadata_db import MetadataDB
+    meta = MetadataDB(str(tmp_dir / "meta.db"))
+    jira, embed = MagicMock(), MagicMock()
+    embed.embed.side_effect = lambda texts: [[0.1] * 768 for _ in texts]
+    sync = JiraIndexer(vector_store, meta, embed, sparse_encoder, jira).sync
+    ticket = _make_jira_issue(comments=[_make_jira_comment()])
+    ticket["fields"]["comment"]["total"] = 2
+    jira.search_issues.return_value = [ticket]
+    jira.get_comments.return_value = [_make_jira_comment(), _make_jira_comment("more")]
+    query = "project = DEV"
+    sync(INSTANCE, query)
+    sync("other", query)
+    assert vector_store.count("jira_discussions") == 4
+    key = _make_cursor_key(INSTANCE, query)
+    cursor = meta.get_jira_sync_cursor(key)
+    ticket["fields"]["comment"]["total"] = 3
+    jira.get_comments.side_effect = RuntimeError("incomplete")
+    with pytest.raises(RuntimeError):
+        sync(INSTANCE, query)
+    assert meta.get_jira_sync_cursor(key) == cursor
+    assert vector_store.count("jira_discussions") == 4
+    meta.delete_chunks_for_jira_ticket(INSTANCE, "DEV-123")
+    jira.search_issues.return_value = [_make_jira_issue(updated="2026-03-09T10:00:00.000+0000")]
+    sync(INSTANCE, query, repair=True)
+    assert meta.get_jira_sync_cursor(key) == cursor
+    assert len(meta.get_chunks_for_jira_ticket(INSTANCE, "DEV-123")) == 1
+    assert len(meta.get_chunks_for_jira_ticket("other", "DEV-123")) == 3
+    assert vector_store.count("jira_discussions") == 2
