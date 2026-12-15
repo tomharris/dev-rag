@@ -156,6 +156,13 @@ repo docs, a normal `devrag index refresh` also works. DevRAG rereads the file
 even if its contents reverted to the previous hash. Searches may temporarily
 show a mix of old and new chunks until the retry completes.
 
+To repair stale PR diffs, review comments or Jira discussions, run
+`devrag index prs owner/repo --repair --since 180d` or
+`devrag index jira --repair --since 180d`. Choose a window covering the
+affected updates. Repair preserves the sync cursor and reconciles only items
+returned by the repo query or configured JQL. Jira sync fetches remaining
+comment pages before retiring stale points.
+
 ### Freshness
 
 Code and repo-doc results whose file changed or disappeared since it was indexed
@@ -203,7 +210,8 @@ devrag index prs owner/repo --since 180d   # Override cursor for backfill
 
 # GitHub Issues (incremental, skips PRs)
 devrag index issues owner/repo             # Last 90 days
-devrag index issues owner/repo --since 30d # Custom lookback
+devrag index issues owner/repo --since 30d # Initial lookback
+devrag index issues owner/repo --repair --since 180d  # Reconcile issues updated in this window, preserving the cursor
 
 # Jira Cloud tickets (incremental via JQL)
 export JIRA_EMAIL=you@company.com

@@ -262,3 +262,20 @@ class QdrantStore:
             return 0
         result = self._client.count(collection_name=collection, exact=True)
         return result.count
+
+    def ids_for_source(self, collection: str, where: dict) -> list[str]:
+        """Read every matching ID, including points missing from SQLite."""
+        if not where:
+            raise ValueError("Source filters are required")
+        if not self._client.collection_exists(collection):
+            return []
+        ids = []
+        offset = None
+        while True:
+            records, offset = self._client.scroll(
+                collection_name=collection, scroll_filter=self._build_filter(where),
+                offset=offset, limit=256, with_payload=["_original_id"], with_vectors=False,
+            )
+            ids.extend(record.payload["_original_id"] for record in records)
+            if offset is None:
+                return ids

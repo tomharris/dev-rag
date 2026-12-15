@@ -188,3 +188,52 @@ def test_chunk_issue_keeps_the_full_slug_alongside_the_bare_name():
     chunks = chunk_issue(_make_issue(), [], repo="acme/backend")
     assert chunks[0].metadata["repo"] == "backend"
     assert chunks[0].metadata["repo_full"] == "acme/backend"
+
+
+def test_reconcile_issue_comments_and_repair_orphans(tmp_dir, vector_store, sparse_encoder, frozen_now, monkeypatch):
+    import pytest
+    from devrag.stores.metadata_db import MetadataDB
+    meta = MetadataDB(str(tmp_dir / "meta.db"))
+    github, embed = MagicMock(), MagicMock()
+    embed.embed.side_effect = lambda texts: [[0.1] * 768 for _ in texts]
+    sync = IssueIndexer(vector_store, meta, embed, sparse_encoder, github).sync
+    github.list_issues.return_value = [_make_issue()]
+    github.get_issue_comments.return_value = [_make_issue_comment(), _make_issue_comment("second")]
+    repo = "one/api"
+    for slug in (repo, "two/api"):
+        sync(slug)
+    old = meta.get_chunks_for_issue(repo, 1)
+    cursor = meta.get_issue_sync_cursor(repo)
+    github.list_issues.return_value = [_make_issue(updated_at="2026-03-05T12:00:00Z")]
+    github.get_issue_comments.side_effect = RuntimeError("offline")
+    with pytest.raises(RuntimeError):
+        sync(repo)
+    assert meta.get_chunks_for_issue(repo, 1) == old
+    github.get_issue_comments.side_effect = None
+    github.get_issue_comments.return_value = [_make_issue_comment()]
+    upsert = vector_store.upsert
+    def fail(**kwargs):
+        if kwargs["collection"] == "issue_discussions":
+            raise RuntimeError("second collection")
+        upsert(**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(vector_store, "upsert", fail)
+        with pytest.raises(RuntimeError):
+            sync(repo)
+    assert meta.get_issue_sync_cursor(repo) == cursor
+    assert meta.get_chunks_for_issue(repo, 1) == old
+    sync(repo)
+    assert len(meta.get_chunks_for_issue(repo, 1)) == 2
+    assert vector_store.count("issue_discussions") == 3
+    assert not meta.pending_keys("issue", repo)
+
+    meta.delete_chunks_for_issue(repo, 1)
+    github.get_issue_comments.return_value = []
+    github.list_issues.return_value = [_make_issue()]
+    cursor = meta.get_issue_sync_cursor(repo)
+    sync(repo, repair=True)
+    assert meta.get_issue_sync_cursor(repo) == cursor
+    assert len(meta.get_chunks_for_issue(repo, 1)) == 1
+    assert vector_store.count("issue_discussions") == 2
+    assert not vector_store.ids_for_source("issue_discussions", {"repo_full": repo})
+    assert len(meta.get_chunks_for_issue("two/api", 1)) == 3

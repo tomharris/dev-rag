@@ -79,3 +79,14 @@ class ReplacementWriter:
             inventory=lambda: {collection: self.meta.get_chunks_for_file(path, repo=repo)},
             commit=commit, index_texts=index_texts, verify=verify,
         )
+
+    def remote(self, source: Source, groups: dict[str, list[Chunk]], where: dict):
+        """Reconcile a complete remote item, including legacy unmapped points."""
+        def commit(conn):
+            ids = [c.id for chunks in groups.values() for c in chunks]
+            MetadataDB.write_remote(conn, source.identity, ids)
+
+        self.replace(
+            source, groups, commit=commit,
+            inventory=lambda: {name: self.store.ids_for_source(name, where) for name in groups},
+        )
