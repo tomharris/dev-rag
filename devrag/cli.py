@@ -5,6 +5,8 @@ from pathlib import Path
 import typer
 
 from devrag.utils.http import resolve_verify
+from devrag.utils.locks import serialized_write, writer_lock
+from devrag.ingest.refresh import RepositoryService, registered_checkout, remove_checkout
 
 _SINCE_PATTERN = re.compile(r"(\d+)d")
 
@@ -223,6 +225,7 @@ def chunk(
 
 
 @index_app.command("repo")
+@serialized_write
 def index_repo(
     path: str = typer.Argument(".", help="Path to repository"),
     full: bool = typer.Option(False, "--full", help="Full re-index (skip incremental)"),
@@ -231,11 +234,8 @@ def index_repo(
 ):
     """Index a local code repository (and, by default, its docs)."""
     from devrag.config import load_config
-    from devrag.ingest.code_indexer import CodeIndexer
-    from devrag.ingest.doc_indexer import DocIndexer
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.locks import repo_lock
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
@@ -245,18 +245,14 @@ def index_repo(
     sparse_encoder = _make_sparse_encoder(config)
     repo_path = Path(path).resolve()
     repo_name = name or repo_path.name
-    indexer = CodeIndexer(store, meta, embedder, sparse_encoder, config.code)
-    from devrag.ingest.refresh import refresh_checkouts
-    doc_indexer = DocIndexer(store, meta, embedder, sparse_encoder, config) if docs and config.code.index_docs else None
-    summary = refresh_checkouts(
-        [(repo_name, str(repo_path))], meta, indexer, doc_indexer,
-        log=typer.echo, lock=repo_lock, full=full, exclude_patterns=config.code.exclude_patterns,
-    )
+    service = RepositoryService(store, meta, embedder, sparse_encoder, config)
+    summary = service.run([(repo_name, str(repo_path))], typer.echo, full=full, docs=docs)
     if summary.partial or summary.aborted or summary.skipped:
         raise typer.Exit(1)
 
 
 @index_app.command("remove-repo")
+@serialized_write
 def remove_repo(
     name: str = typer.Argument(..., help="Repo name to remove from index"),
 ):
@@ -268,15 +264,7 @@ def remove_repo(
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
     meta = MetadataDB(str(db_dir / "metadata.db"))
-    chunk_ids = meta.repo_chunk_ids(name)
-    if chunk_ids:
-        ids = chunk_ids
-        # chunk_sources holds both code and doc chunks for the repo; IDs are
-        # disjoint across collections, so delete from both (absent IDs are no-ops).
-        store.delete("code_chunks", ids)
-        store.delete("documents", ids)
-    meta.remove_repo(name)
-    typer.echo(f"Removed repo '{name}' ({len(chunk_ids)} chunks deleted).")
+    typer.echo(remove_checkout(store, meta, name))
 
 
 @index_app.command("refresh")
@@ -294,19 +282,21 @@ def index_refresh(
     """
     from devrag.stores.metadata_db import MetadataDB
     from devrag.utils.git import infer_repo
-    from devrag.utils.locks import queued_repo_lock, repo_lock
+    from devrag.utils.locks import queued_repo_lock
 
     db_dir = Path("~/.local/share/devrag").expanduser()
     db_dir.mkdir(parents=True, exist_ok=True)
     meta = MetadataDB(str(db_dir / "metadata.db"))
 
-    repos = meta.get_all_repos()
-    if not repos:
-        typer.echo("No code repos registered. Run 'devrag index repo .' to index code.")
-        return
     if not path:
-        _refresh_repos(repos, meta, full, lock=repo_lock)
+        with writer_lock():
+            repos = meta.get_all_repos()
+            if not repos:
+                typer.echo("No code repos registered. Run 'devrag index repo .' to index code.")
+                return
+            _refresh_repos(repos, meta, full)
         return
+    repos = meta.get_all_repos()
     name = infer_repo(Path(path), repos)
     if not name:
         typer.echo(f"No registered repo contains {path}.", err=True)
@@ -316,26 +306,20 @@ def index_refresh(
         if not acquired:
             typer.echo(f"A refresh of {name} is already queued.")
             return
-        _refresh_repos([(name, dict(repos)[name])], meta, full, lock=None)
+        if (name, dict(repos)[name]) in meta.get_all_repos():
+            _refresh_repos([(name, dict(repos)[name])], meta, full, queued=True)
 
 
-def _refresh_repos(repos, meta, full, lock, *, store=None, reset=False):
+def _refresh_repos(repos, meta, full, *, queued=False, store=None, reset=False):
     from devrag.config import load_config
-    from devrag.ingest.code_indexer import CodeIndexer
-    from devrag.ingest.doc_indexer import DocIndexer
-    from devrag.ingest.refresh import refresh_checkouts
     from devrag.stores.qdrant_store import QdrantStore
 
     config = load_config(project_dir=Path.cwd())
     store = store or QdrantStore.from_config(config)
     embedder = _make_embedder(config)
     sparse = _make_sparse_encoder(config)
-    code = CodeIndexer(store, meta, embedder, sparse, config.code)
-    docs = DocIndexer(store, meta, embedder, sparse, config) if config.code.index_docs else None
-    summary = refresh_checkouts(
-        repos, meta, code, docs, lock=lock, full=full, log=typer.echo,
-        clear_store=None if reset else store, exclude_patterns=config.code.exclude_patterns,
-    )
+    service = RepositoryService(store, meta, embedder, sparse, config)
+    summary = service.run(repos, typer.echo, full=full, clear=not reset, queued=queued)
     typer.echo(summary.footer())
     if summary.partial or summary.aborted:
         raise typer.Exit(1)
@@ -394,6 +378,7 @@ def hooks_uninstall(
 
 
 @index_app.command("docs")
+@serialized_write
 def index_docs_cmd(
     path: str = typer.Argument(..., help="Path to docs directory"),
     glob: str = typer.Option("**/*.md", help="Glob pattern(s), comma-separated"),
@@ -425,27 +410,28 @@ def index_prs(
 ):
     """Sync GitHub PRs for a repository."""
     days = _parse_since(since)
-    from devrag.config import load_config
-    from devrag.ingest.pr_indexer import PRIndexer
-    from devrag.stores.qdrant_store import QdrantStore
-    from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_pr_sync_stats
-    from devrag.utils.github import GitHubClient
-    config = load_config(project_dir=Path.cwd())
-    token = os.environ.get(config.prs.github_token_env)
-    if not token:
-        typer.echo(f"Error: {config.prs.github_token_env} environment variable not set.", err=True)
-        raise typer.Exit(1)
-    store = QdrantStore.from_config(config)
-    db_dir = Path("~/.local/share/devrag").expanduser()
-    db_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataDB(str(db_dir / "metadata.db"))
-    embedder = _make_embedder(config)
-    sparse_encoder = _make_sparse_encoder(config)
-    github = GitHubClient(token=token, verify=resolve_verify(config.network.ca_bundle))
-    indexer = PRIndexer(store, meta, embedder, sparse_encoder, github, chunk_max_tokens=config.prs.chunk_max_tokens)
-    stats = indexer.sync(repo, since_days=days, repair=repair)
-    typer.echo(format_pr_sync_stats(stats))
+    with writer_lock():
+        from devrag.config import load_config
+        from devrag.ingest.pr_indexer import PRIndexer
+        from devrag.stores.qdrant_store import QdrantStore
+        from devrag.stores.metadata_db import MetadataDB
+        from devrag.utils.formatters import format_pr_sync_stats
+        from devrag.utils.github import GitHubClient
+        config = load_config(project_dir=Path.cwd())
+        token = os.environ.get(config.prs.github_token_env)
+        if not token:
+            typer.echo(f"Error: {config.prs.github_token_env} environment variable not set.", err=True)
+            raise typer.Exit(1)
+        store = QdrantStore.from_config(config)
+        db_dir = Path("~/.local/share/devrag").expanduser()
+        db_dir.mkdir(parents=True, exist_ok=True)
+        meta = MetadataDB(str(db_dir / "metadata.db"))
+        embedder = _make_embedder(config)
+        sparse_encoder = _make_sparse_encoder(config)
+        github = GitHubClient(token=token, verify=resolve_verify(config.network.ca_bundle))
+        indexer = PRIndexer(store, meta, embedder, sparse_encoder, github, chunk_max_tokens=config.prs.chunk_max_tokens)
+        stats = indexer.sync(repo, since_days=days, repair=repair)
+        typer.echo(format_pr_sync_stats(stats))
 
 
 @index_app.command("issues")
@@ -456,28 +442,29 @@ def index_issues(
 ):
     """Sync GitHub issues for a repository."""
     days = _parse_since(since)
-    from devrag.config import load_config
-    from devrag.ingest.issue_indexer import IssueIndexer
-    from devrag.stores.qdrant_store import QdrantStore
-    from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_issue_sync_stats
-    from devrag.utils.github import GitHubClient
-    config = load_config(project_dir=Path.cwd())
-    token = os.environ.get(config.issues.github_token_env)
-    if not token:
-        typer.echo(f"Error: {config.issues.github_token_env} environment variable not set.", err=True)
-        raise typer.Exit(1)
-    store = QdrantStore.from_config(config)
-    db_dir = Path("~/.local/share/devrag").expanduser()
-    db_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataDB(str(db_dir / "metadata.db"))
-    embedder = _make_embedder(config)
-    sparse_encoder = _make_sparse_encoder(config)
-    github = GitHubClient(token=token, verify=resolve_verify(config.network.ca_bundle))
-    indexer = IssueIndexer(store, meta, embedder, sparse_encoder, github, chunk_max_tokens=config.issues.chunk_max_tokens,
-                           include_labels=config.issues.include_labels, exclude_labels=config.issues.exclude_labels)
-    stats = indexer.sync(repo, since_days=days, repair=repair)
-    typer.echo(format_issue_sync_stats(stats))
+    with writer_lock():
+        from devrag.config import load_config
+        from devrag.ingest.issue_indexer import IssueIndexer
+        from devrag.stores.qdrant_store import QdrantStore
+        from devrag.stores.metadata_db import MetadataDB
+        from devrag.utils.formatters import format_issue_sync_stats
+        from devrag.utils.github import GitHubClient
+        config = load_config(project_dir=Path.cwd())
+        token = os.environ.get(config.issues.github_token_env)
+        if not token:
+            typer.echo(f"Error: {config.issues.github_token_env} environment variable not set.", err=True)
+            raise typer.Exit(1)
+        store = QdrantStore.from_config(config)
+        db_dir = Path("~/.local/share/devrag").expanduser()
+        db_dir.mkdir(parents=True, exist_ok=True)
+        meta = MetadataDB(str(db_dir / "metadata.db"))
+        embedder = _make_embedder(config)
+        sparse_encoder = _make_sparse_encoder(config)
+        github = GitHubClient(token=token, verify=resolve_verify(config.network.ca_bundle))
+        indexer = IssueIndexer(store, meta, embedder, sparse_encoder, github, chunk_max_tokens=config.issues.chunk_max_tokens,
+                               include_labels=config.issues.include_labels, exclude_labels=config.issues.exclude_labels)
+        stats = indexer.sync(repo, since_days=days, repair=repair)
+        typer.echo(format_issue_sync_stats(stats))
 
 
 @index_app.command("jira")
@@ -487,35 +474,36 @@ def index_jira(
 ):
     """Sync Jira Cloud tickets based on configured JQL filter."""
     days = _parse_since(since)
-    from devrag.config import load_config
-    from devrag.ingest.jira_indexer import JiraIndexer
-    from devrag.stores.qdrant_store import QdrantStore
-    from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_jira_sync_stats
-    from devrag.utils.jira_client import JiraClient
-    config = load_config(project_dir=Path.cwd())
-    if not config.jira.instance_url:
-        typer.echo("Error: jira.instance_url not configured in ~/.config/devrag/devrag.yaml", err=True)
-        raise typer.Exit(1)
-    if not config.jira.jql:
-        typer.echo("Error: jira.jql not configured in .devrag.yaml", err=True)
-        raise typer.Exit(1)
-    email = os.environ.get(config.jira.jira_email_env)
-    token = os.environ.get(config.jira.jira_token_env)
-    if not email or not token:
-        typer.echo(f"Error: {config.jira.jira_email_env} and {config.jira.jira_token_env} environment variables must be set.", err=True)
-        raise typer.Exit(1)
-    store = QdrantStore.from_config(config)
-    db_dir = Path("~/.local/share/devrag").expanduser()
-    db_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataDB(str(db_dir / "metadata.db"))
-    embedder = _make_embedder(config)
-    sparse_encoder = _make_sparse_encoder(config)
-    jira = JiraClient(instance_url=config.jira.instance_url, email=email, api_token=token,
-                      verify=resolve_verify(config.network.ca_bundle))
-    indexer = JiraIndexer(store, meta, embedder, sparse_encoder, jira, chunk_max_tokens=config.jira.chunk_max_tokens)
-    stats = indexer.sync(config.jira.instance_url, config.jira.jql, since_days=days, repair=repair)
-    typer.echo(format_jira_sync_stats(stats))
+    with writer_lock():
+        from devrag.config import load_config
+        from devrag.ingest.jira_indexer import JiraIndexer
+        from devrag.stores.qdrant_store import QdrantStore
+        from devrag.stores.metadata_db import MetadataDB
+        from devrag.utils.formatters import format_jira_sync_stats
+        from devrag.utils.jira_client import JiraClient
+        config = load_config(project_dir=Path.cwd())
+        if not config.jira.instance_url:
+            typer.echo("Error: jira.instance_url not configured in ~/.config/devrag/devrag.yaml", err=True)
+            raise typer.Exit(1)
+        if not config.jira.jql:
+            typer.echo("Error: jira.jql not configured in .devrag.yaml", err=True)
+            raise typer.Exit(1)
+        email = os.environ.get(config.jira.jira_email_env)
+        token = os.environ.get(config.jira.jira_token_env)
+        if not email or not token:
+            typer.echo(f"Error: {config.jira.jira_email_env} and {config.jira.jira_token_env} environment variables must be set.", err=True)
+            raise typer.Exit(1)
+        store = QdrantStore.from_config(config)
+        db_dir = Path("~/.local/share/devrag").expanduser()
+        db_dir.mkdir(parents=True, exist_ok=True)
+        meta = MetadataDB(str(db_dir / "metadata.db"))
+        embedder = _make_embedder(config)
+        sparse_encoder = _make_sparse_encoder(config)
+        jira = JiraClient(instance_url=config.jira.instance_url, email=email, api_token=token,
+                          verify=resolve_verify(config.network.ca_bundle))
+        indexer = JiraIndexer(store, meta, embedder, sparse_encoder, jira, chunk_max_tokens=config.jira.chunk_max_tokens)
+        stats = indexer.sync(config.jira.instance_url, config.jira.jql, since_days=days, repair=repair)
+        typer.echo(format_jira_sync_stats(stats))
 
 
 @index_app.command("slite")
@@ -524,30 +512,31 @@ def index_slite(
 ):
     """Sync Slite pages for the configured workspace."""
     days = _parse_since(since)
-    from devrag.config import load_config
-    from devrag.ingest.slite_indexer import SliteIndexer
-    from devrag.stores.qdrant_store import QdrantStore
-    from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_slite_sync_stats
-    from devrag.utils.slite_client import SliteClient
-    config = load_config(project_dir=Path.cwd())
-    token = os.environ.get(config.slite.slite_token_env)
-    if not token:
-        typer.echo(f"Error: {config.slite.slite_token_env} environment variable not set.", err=True)
-        raise typer.Exit(1)
-    store = QdrantStore.from_config(config)
-    db_dir = Path("~/.local/share/devrag").expanduser()
-    db_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataDB(str(db_dir / "metadata.db"))
-    embedder = _make_embedder(config)
-    sparse_encoder = _make_sparse_encoder(config)
-    slite = SliteClient(api_token=token, verify=resolve_verify(config.network.ca_bundle),
-                        max_retries=config.slite.max_retries)
-    indexer = SliteIndexer(store, meta, embedder, sparse_encoder, slite, chunk_max_tokens=config.slite.chunk_max_tokens,
-                           chunk_overlap_tokens=config.slite.chunk_overlap_tokens,
-                           channel_ids=config.slite.channel_ids)
-    stats = indexer.sync(since_days=days)
-    typer.echo(format_slite_sync_stats(stats))
+    with writer_lock():
+        from devrag.config import load_config
+        from devrag.ingest.slite_indexer import SliteIndexer
+        from devrag.stores.qdrant_store import QdrantStore
+        from devrag.stores.metadata_db import MetadataDB
+        from devrag.utils.formatters import format_slite_sync_stats
+        from devrag.utils.slite_client import SliteClient
+        config = load_config(project_dir=Path.cwd())
+        token = os.environ.get(config.slite.slite_token_env)
+        if not token:
+            typer.echo(f"Error: {config.slite.slite_token_env} environment variable not set.", err=True)
+            raise typer.Exit(1)
+        store = QdrantStore.from_config(config)
+        db_dir = Path("~/.local/share/devrag").expanduser()
+        db_dir.mkdir(parents=True, exist_ok=True)
+        meta = MetadataDB(str(db_dir / "metadata.db"))
+        embedder = _make_embedder(config)
+        sparse_encoder = _make_sparse_encoder(config)
+        slite = SliteClient(api_token=token, verify=resolve_verify(config.network.ca_bundle),
+                            max_retries=config.slite.max_retries)
+        indexer = SliteIndexer(store, meta, embedder, sparse_encoder, slite, chunk_max_tokens=config.slite.chunk_max_tokens,
+                               chunk_overlap_tokens=config.slite.chunk_overlap_tokens,
+                               channel_ids=config.slite.channel_ids)
+        stats = indexer.sync(since_days=days)
+        typer.echo(format_slite_sync_stats(stats))
 
 
 @index_app.command("slack")
@@ -560,40 +549,41 @@ def index_slack(
     (default SLACK_XOXC_TOKEN / SLACK_XOXD_COOKIE).
     """
     days = _parse_since(since)
-    from devrag.config import load_config
-    from devrag.ingest.slack_indexer import SlackIndexer
-    from devrag.stores.qdrant_store import QdrantStore
-    from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_slack_sync_stats
-    from devrag.utils.slack_client import SlackClient
-    config = load_config(project_dir=Path.cwd())
-    token = os.environ.get(config.slack.slack_token_env)
-    cookie = os.environ.get(config.slack.slack_cookie_env)
-    if not token or not cookie:
-        typer.echo(
-            f"Error: set {config.slack.slack_token_env} (xoxc token) and "
-            f"{config.slack.slack_cookie_env} (xoxd cookie) environment variables.",
-            err=True,
-        )
-        raise typer.Exit(1)
-    store = QdrantStore.from_config(config)
-    db_dir = Path("~/.local/share/devrag").expanduser()
-    db_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataDB(str(db_dir / "metadata.db"))
-    embedder = _make_embedder(config)
-    sparse_encoder = _make_sparse_encoder(config)
-    rpm = config.slack.requests_per_minute
-    slack = SlackClient(token=token, cookie=cookie, ca_bundle=config.network.ca_bundle,
-                        min_request_interval=(60.0 / rpm if rpm > 0 else 0.0),
-                        max_retries=config.slack.max_retries)
-    indexer = SlackIndexer(store, meta, embedder, sparse_encoder, slack,
-                           chunk_max_tokens=config.slack.chunk_max_tokens,
-                           chunk_overlap_tokens=config.slack.chunk_overlap_tokens,
-                           channel_ids=config.slack.channel_ids,
-                           gap_minutes=config.slack.gap_minutes,
-                           max_reply_workers=config.slack.max_reply_workers)
-    stats = indexer.sync(since_days=days)
-    typer.echo(format_slack_sync_stats(stats))
+    with writer_lock():
+        from devrag.config import load_config
+        from devrag.ingest.slack_indexer import SlackIndexer
+        from devrag.stores.qdrant_store import QdrantStore
+        from devrag.stores.metadata_db import MetadataDB
+        from devrag.utils.formatters import format_slack_sync_stats
+        from devrag.utils.slack_client import SlackClient
+        config = load_config(project_dir=Path.cwd())
+        token = os.environ.get(config.slack.slack_token_env)
+        cookie = os.environ.get(config.slack.slack_cookie_env)
+        if not token or not cookie:
+            typer.echo(
+                f"Error: set {config.slack.slack_token_env} (xoxc token) and "
+                f"{config.slack.slack_cookie_env} (xoxd cookie) environment variables.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        store = QdrantStore.from_config(config)
+        db_dir = Path("~/.local/share/devrag").expanduser()
+        db_dir.mkdir(parents=True, exist_ok=True)
+        meta = MetadataDB(str(db_dir / "metadata.db"))
+        embedder = _make_embedder(config)
+        sparse_encoder = _make_sparse_encoder(config)
+        rpm = config.slack.requests_per_minute
+        slack = SlackClient(token=token, cookie=cookie, ca_bundle=config.network.ca_bundle,
+                            min_request_interval=(60.0 / rpm if rpm > 0 else 0.0),
+                            max_retries=config.slack.max_retries)
+        indexer = SlackIndexer(store, meta, embedder, sparse_encoder, slack,
+                               chunk_max_tokens=config.slack.chunk_max_tokens,
+                               chunk_overlap_tokens=config.slack.chunk_overlap_tokens,
+                               channel_ids=config.slack.channel_ids,
+                               gap_minutes=config.slack.gap_minutes,
+                               max_reply_workers=config.slack.max_reply_workers)
+        stats = indexer.sync(since_days=days)
+        typer.echo(format_slack_sync_stats(stats))
 
 
 @index_app.command("sessions")
@@ -603,24 +593,25 @@ def index_sessions(
 ):
     """Index local Claude Code JSONL session logs."""
     days = _parse_since(since)
-    from devrag.config import load_config
-    from devrag.ingest.session_indexer import SessionsIndexer
-    from devrag.stores.qdrant_store import QdrantStore
-    from devrag.stores.metadata_db import MetadataDB
-    from devrag.utils.formatters import format_session_sync_stats
-    config = load_config(project_dir=Path.cwd())
-    store = QdrantStore.from_config(config)
-    db_dir = Path("~/.local/share/devrag").expanduser()
-    db_dir.mkdir(parents=True, exist_ok=True)
-    meta = MetadataDB(str(db_dir / "metadata.db"))
-    embedder = _make_embedder(config)
-    sparse_encoder = _make_sparse_encoder(config)
-    dir_path = Path((logs_dir or config.sessions.logs_dir)).expanduser()
-    indexer = SessionsIndexer(store, meta, embedder, sparse_encoder, dir_path,
-                              chunk_max_tokens=config.sessions.chunk_max_tokens,
-                              backfill_days=config.sessions.backfill_days)
-    stats = indexer.sync(since_days=days)
-    typer.echo(format_session_sync_stats(stats))
+    with writer_lock():
+        from devrag.config import load_config
+        from devrag.ingest.session_indexer import SessionsIndexer
+        from devrag.stores.qdrant_store import QdrantStore
+        from devrag.stores.metadata_db import MetadataDB
+        from devrag.utils.formatters import format_session_sync_stats
+        config = load_config(project_dir=Path.cwd())
+        store = QdrantStore.from_config(config)
+        db_dir = Path("~/.local/share/devrag").expanduser()
+        db_dir.mkdir(parents=True, exist_ok=True)
+        meta = MetadataDB(str(db_dir / "metadata.db"))
+        embedder = _make_embedder(config)
+        sparse_encoder = _make_sparse_encoder(config)
+        dir_path = Path((logs_dir or config.sessions.logs_dir)).expanduser()
+        indexer = SessionsIndexer(store, meta, embedder, sparse_encoder, dir_path,
+                                  chunk_max_tokens=config.sessions.chunk_max_tokens,
+                                  backfill_days=config.sessions.backfill_days)
+        stats = indexer.sync(since_days=days)
+        typer.echo(format_session_sync_stats(stats))
 
 
 @app.command()
@@ -852,6 +843,7 @@ app.add_typer(eval_app, name="eval")
 
 
 @app.command()
+@serialized_write
 def reindex(
     all_collections: bool = typer.Option(False, "--all", help="Clear all indexes, sync cursors, and vector collections, then re-index known code repos"),
     name: str = typer.Option("", "--name", help="Re-index a single repo by name (preserves other repos and external sources)"),
@@ -865,7 +857,6 @@ def reindex(
         typer.echo("Usage: devrag reindex --all | --name <repo>")
         raise typer.Exit(1)
 
-    from devrag.utils.locks import repo_lock
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
@@ -873,21 +864,12 @@ def reindex(
     meta = MetadataDB(str(db_dir / "metadata.db"))
 
     if name:
-        # Single-repo reindex: remove then re-index non-incrementally
-        repos = meta.get_all_repos()
-        match = next(((n, p) for n, p in repos if n == name), None)
-        if not match:
-            registered = [n for n, _ in repos]
-            typer.echo(f"Repo '{name}' not found. Registered repos: {', '.join(registered) or '(none)'}")
+        try:
+            match = registered_checkout(meta, name)
+        except ValueError as exc:
+            typer.echo(str(exc))
             raise typer.Exit(1)
-        repo_name, repo_path = match
-        repo_dir = Path(repo_path)
-        if not repo_dir.is_dir():
-            meta.skip_attempt(repo_name, repo_path)
-            typer.echo(f"Directory not found: {repo_path}")
-            raise typer.Exit(1)
-
-        _refresh_repos([match], meta, True, repo_lock, store=store)
+        _refresh_repos([match], meta, True, store=store)
         return
 
     # --all: full reset
@@ -903,7 +885,7 @@ def reindex(
     typer.echo("Cleared all indexes and sync cursors.")
 
     if repos:
-        _refresh_repos(repos, meta, True, repo_lock, store=store, reset=True)
+        _refresh_repos(repos, meta, True, store=store, reset=True)
     else:
         typer.echo("No code repos registered. Run 'devrag index repo .' to index code.")
 

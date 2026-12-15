@@ -741,12 +741,12 @@ class MetadataDB:
     def log_query_metric(self, query: str, collections: list[str], vector_ms: float,
                          bm25_ms: float, rerank_ms: float, total_ms: float,
                          result_count: int, classification: str) -> None:
-        self._conn.execute(
-            "INSERT INTO query_metrics (query, collections, vector_ms, bm25_ms, rerank_ms, total_ms, result_count, classification) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (query, ",".join(collections), vector_ms, bm25_ms, rerank_ms, total_ms, result_count, classification),
-        )
-        self._conn.commit()
+        with self._write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO query_metrics (query, collections, vector_ms, bm25_ms, rerank_ms, total_ms, result_count, classification) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (query, ",".join(collections), vector_ms, bm25_ms, rerank_ms, total_ms, result_count, classification),
+            )
 
     def get_query_metrics(self, limit: int = 100) -> list[dict]:
         rows = self._conn.execute(

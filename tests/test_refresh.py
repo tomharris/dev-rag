@@ -245,6 +245,7 @@ def test_mcp_index_records_missing_registered_checkout(tmp_path, monkeypatch):
     from devrag import mcp_server
     from devrag.stores.metadata_db import MetadataDB
 
+    monkeypatch.setenv("HOME", str(tmp_path))
     root = tmp_path / "missing"
     meta = MetadataDB(str(tmp_path / "metadata.db"))
     meta.begin_attempt("api", str(root))
