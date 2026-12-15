@@ -488,3 +488,17 @@ vendored chunks dropped), a handful of intervals exclude zero, mostly in
 retrieval only and none on MRR or R@5 after the fused reranker; none is
 corrected for the number tried. Reranking hides most embedding differences.
 Dropping vendored chunks (36% of these) changed fused MRR by under 0.01.
+
+### Case identity
+
+Give each JSONL row a unique string `case_id` for stable comparisons across
+edits. Without one, the runner uses query, scope, filters and occurrence.
+Comparisons with legacy output pair repeated questions in occurrence order
+because those files omit filters.
+
+```json
+{"case_id":"app-auth","query":"where is auth?","filters":{"repo":"app"},"expected_files":["app:src/auth.py"]}
+```
+
+Bare paths still match any repository. Use `repo:path` or `owner/repo:path`
+to require a matching checkout name or GitHub slug.
