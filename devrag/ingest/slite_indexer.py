@@ -6,6 +6,7 @@ import logging
 import httpx
 
 from devrag.ingest.doc_indexer import split_markdown, CHARS_PER_TOKEN
+from devrag.ingest.replacement import ReplacementWriter, Source
 from devrag.types import Chunk, SliteSyncStats
 from devrag.utils.slite_client import SliteClient
 
@@ -128,10 +129,8 @@ class SliteIndexer:
         chunk_overlap_tokens: int = 50,
         channel_ids: list[str] | None = None,
     ) -> None:
-        self.vector_store = vector_store
+        self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.metadata_db = metadata_db
-        self.embedder = embedder
-        self.sparse_encoder = sparse_encoder
         self.slite = slite_client
         self.chunk_max_tokens = chunk_max_tokens
         self.chunk_overlap_tokens = chunk_overlap_tokens
@@ -206,41 +205,29 @@ class SliteIndexer:
             except httpx.TimeoutException:
                 logger.warning("Slite API timeout for note %s, stopping sweep to resume later", note_id)
                 break
-            content = full_note.get("content", "")
-            if content and content.strip():
-                old_chunk_ids = self.metadata_db.get_chunks_for_slite_page(cursor_key, note_id)
-                if old_chunk_ids:
-                    self.vector_store.delete("slite_pages", old_chunk_ids)
-                    self.metadata_db.delete_chunks_for_slite_page(cursor_key, note_id)
+            if not isinstance(full_note.get("content"), str) or full_note.get("id") != note_id:
+                stats.pages_errored += 1
+                break
+            full_note = {**note, **full_note, "lastEditedAt": last_edited}
+            chunks = chunk_slite_page(full_note, self.chunk_max_tokens, self.chunk_overlap_tokens)
+            for chunk in chunks:
+                chunk.text = _truncate_text(chunk.text, self.chunk_max_tokens)
 
-                full_note["title"] = full_note.get("title", note.get("title", ""))
-                full_note["url"] = full_note.get("url", note.get("url", ""))
-                full_note["lastEditedAt"] = last_edited
+            def commit(conn):
+                conn.execute("DELETE FROM slite_chunk_sources WHERE workspace_id=? AND page_id=?",
+                             (cursor_key, note_id))
+                conn.executemany("INSERT INTO slite_chunk_sources VALUES (?,?,?)",
+                                 [(c.id, cursor_key, note_id) for c in chunks])
 
-                chunks = chunk_slite_page(
-                    full_note,
-                    max_tokens=self.chunk_max_tokens,
-                    overlap_tokens=self.chunk_overlap_tokens,
-                )
-                if chunks:
-                    texts = [_truncate_text(c.text, self.chunk_max_tokens) for c in chunks]
-                    embeddings = self.embedder.embed(texts)
-                    sparse_embeddings = self.sparse_encoder.encode(texts)
-                    self.vector_store.upsert(
-                        collection="slite_pages",
-                        ids=[c.id for c in chunks],
-                        embeddings=embeddings,
-                        documents=texts,
-                        metadatas=[c.metadata for c in chunks],
-                        sparse_embeddings=sparse_embeddings,
-                        wait=False,
-                    )
-                    for chunk in chunks:
-                        self.metadata_db.set_slite_chunk_source(chunk.id, cursor_key, note_id)
-                    stats.pages_indexed += 1
-                    stats.chunks_created += len(chunks)
-                else:
-                    stats.pages_skipped += 1
+            self.writer.replace(
+                Source("slite", cursor_key, note_id), {"slite_pages": chunks},
+                inventory=lambda: {"slite_pages": self.metadata_db.get_chunks_for_slite_page(
+                    cursor_key, note_id)},
+                commit=commit,
+            )
+            if chunks:
+                stats.pages_indexed += 1
+                stats.chunks_created += len(chunks)
             else:
                 stats.pages_skipped += 1
 

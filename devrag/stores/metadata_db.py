@@ -216,6 +216,10 @@ class MetadataDB:
             CREATE INDEX IF NOT EXISTS idx_slack_chunk_sources_channel
                 ON slack_chunk_sources(channel_id);
 
+            CREATE TABLE IF NOT EXISTS session_mtimes (
+                session_id TEXT PRIMARY KEY, mtime REAL NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS session_sync_cursors (
                 cursor_key TEXT PRIMARY KEY,
                 last_synced TEXT NOT NULL
@@ -348,6 +352,7 @@ class MetadataDB:
             DELETE FROM slite_chunk_sources;
             DELETE FROM slack_sync_cursors;
             DELETE FROM slack_chunk_sources;
+            DELETE FROM session_mtimes;
             DELETE FROM session_sync_cursors;
             DELETE FROM session_chunk_sources;
         """)
@@ -690,6 +695,10 @@ class MetadataDB:
             chunk_ids,
         )
         self._conn.commit()
+
+    def sessions_at(self, mtime: float) -> set[str]:
+        return {row[0] for row in self._conn.execute(
+            "SELECT session_id FROM session_mtimes WHERE mtime=?", (mtime,))}
 
     def get_session_sync_cursor(self, cursor_key: str) -> str | None:
         row = self._conn.execute(
