@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+from collections import Counter
 from pathlib import Path
 
 
@@ -70,17 +71,20 @@ def _identify(result: dict, expected_files: set[str], expected_prs: set[str], id
         return str(pr)
     file_path = result.get("file_path")
     if file_path:
-        matched = match_expected_file(str(file_path), expected_files)
-        if matched is not None:
-            return matched
+        repos = {result.get("repo"), result.get("repo_full")}
+        for expected in sorted(expected_files, key=lambda e: (":" not in e, -len(e), e)):
+            repo, sep, path = expected.partition(":")
+            if sep and repo not in repos:
+                continue
+            if match_expected_file(str(file_path), {path if sep else expected}) is not None:
+                return expected
     return f"__miss_{idx}__"
 
 
 def compute_metrics(test_cases: list[dict], search_results: dict[str, list[dict]], k: int = 5) -> dict[str, float]:
     all_precision, all_recall, all_mrr = [], [], []
     for case in test_cases:
-        query = case["query"]
-        results = search_results.get(query, [])
+        results = search_results.get(case.get("case_id", case["query"]), [])
         expected_files = set(case.get("expected_files", []))
         expected_prs = {str(p) for p in case.get("expected_prs", [])}
         retrieved = [_identify(r, expected_files, expected_prs, i) for i, r in enumerate(results)]
@@ -110,14 +114,44 @@ def compute_grouped_metrics(test_cases: list[dict], search_results: dict[str, li
             for name, cases in sorted(groups.items())}
 
 
+def _assign_ids(rows: list[dict], *, legacy=False) -> dict[str, dict]:
+    occurrences = Counter()
+    indexed = {}
+    for row in rows:
+        key = row["query"]
+        if not legacy and (row.get("filters") or row.get("scope", "all") != "all"):
+            key += json.dumps([row.get("scope", "all"), row.get("filters") or {}], sort_keys=True)
+        occurrences[key] += 1
+        fallback = f"{key}#{occurrences[key]}"
+        case_id = fallback if legacy else row.get("case_id", row.get("id", fallback))
+        if not isinstance(case_id, str) or not case_id.strip():
+            raise ValueError("Case ID must be a nonempty string")
+        if case_id in indexed:
+            raise ValueError(f"Duplicate case ID: {case_id}")
+        indexed[case_id] = row
+    return indexed
+
+
 def load_test_queries(path: Path) -> list[dict]:
-    cases = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                cases.append(json.loads(line))
-    return cases
+    return [dict(row, case_id=key) for key, row in _assign_ids(load_results(path)).items()]
+
+
+def comparison_pairs(left, right):
+    # Old result files omitted filters. Their only join key is query occurrence.
+    legacy = any("case_id" not in row for row in left + right)
+    a = _assign_ids(left, legacy=legacy)
+    b = _assign_ids(right, legacy=legacy)
+    return [(a[key].get("case_id", b[key].get("case_id", key)), a[key], b[key])
+            for key in sorted(a.keys() & b.keys())]
+
+
+def result_sources(row):
+    sources = []
+    for item in row.get("results", []):
+        repo = item.get("repo_full") or item.get("repo")
+        source = item.get("file_path", item.get("pr_number", "?"))
+        sources.append(f"{repo}:{source}" if repo else str(source))
+    return sources
 
 
 def save_results(results: list[dict], path: Path) -> None:

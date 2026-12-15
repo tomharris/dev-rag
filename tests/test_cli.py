@@ -246,3 +246,44 @@ def test_cli_search_scope_beats_expand_flag(mock_get, mock_db):
         srd.return_value = []
         runner.invoke(app, ["search", "auth", "--expand", "--scope", "code"])
         assert srd.call_args.kwargs["expand"] is False
+
+
+def test_eval_preserves_repeated_queries_by_repo(tmp_path, vector_store, sparse_encoder, monkeypatch):
+    import json
+    from devrag import cli
+    from devrag.config import DevragConfig
+    from devrag.retrieve.hybrid_search import HybridSearch
+
+    class Dense:
+        def embed_query(self, query):
+            return [0.1] * 768
+
+    vector_store.upsert("code_chunks", ["a", "b"], [[0.1] * 768] * 2, ["q", "q"],
+                        [{"repo": r, "file_path": "x.py"} for r in ("a", "b")],
+                        sparse_encoder.encode(["q", "q"]))
+    hybrid = HybridSearch(vector_store, Dense(), sparse_encoder)
+    monkeypatch.setattr(cli, "_get_search_components", lambda: (hybrid, None, DevragConfig()))
+    cases = tmp_path / "cases"
+    output = tmp_path / "results"
+    cases.write_text("".join(json.dumps({
+        "query": "q", "case_id": repo, "scope": "code", "filters": {"repo": repo},
+        "expected_files": ["a:x.py"], "hop_type": repo,
+    }) + "\n" for repo in ("a", "b")))
+    result = runner.invoke(app, ["eval", "run", str(cases), "--output", str(output)])
+    assert result.exit_code == 0
+    assert "MRR: 0.500" in result.stdout
+    assert "a              n=1   P@5=1.000  R@5=1.000  MRR=1.000" in result.stdout
+    assert "b              n=1   P@5=0.000  R@5=0.000  MRR=0.000" in result.stdout
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [(r["case_id"], r["results"][0]["repo"]) for r in rows] == [("a", "a"), ("b", "b")]
+
+
+def test_eval_compare_pairs_legacy_occurrences(tmp_path):
+    old = tmp_path / "old"
+    old.write_text('{"query":"q","results":[]}\n' * 2)
+    new = tmp_path / "new"
+    new.write_text('{"query":"q","case_id":"a","results":[]}\n'
+                   '{"query":"q","case_id":"b","results":[{"file_path":"x.py"}]}\n')
+    result = runner.invoke(app, ["eval", "compare", str(old), str(new)])
+    assert "Common queries: 2" in result.stdout
+    assert "CHANGED: q [b]" in result.stdout

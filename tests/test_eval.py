@@ -139,3 +139,21 @@ def test_compute_metrics_recall_never_exceeds_one():
     assert metrics["recall_at_5"] == pytest.approx(1.0)
     # Both results really are relevant, so precision counts both.
     assert metrics["precision_at_5"] == pytest.approx(1.0)
+
+
+def test_case_ids_are_unique_and_stable_for_legacy_queries(tmp_path):
+    from devrag.eval import load_test_queries
+
+    path = tmp_path / "cases"
+    path.write_text('{"query":"q"}\n{"query":"q"}\n')
+    assert [c["case_id"] for c in load_test_queries(path)] == ["q#1", "q#2"]
+    path.write_text('{"query":"q","case_id":"x"}\n{"query":"r","case_id":"x"}\n')
+    with pytest.raises(ValueError, match="Duplicate case ID: x"):
+        load_test_queries(path)
+
+
+def test_qualified_files_require_the_expected_owner():
+    cases = [{"query": "q", "case_id": "x", "expected_files": ["one/app:src/main.py"]}]
+    results = {"x": [{"repo_full": "two/app", "file_path": "src/main.py"},
+                     {"repo_full": "one/app", "file_path": "/checkout/src/main.py"}]}
+    assert compute_metrics(cases, results)["mrr"] == 0.5

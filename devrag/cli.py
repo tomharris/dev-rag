@@ -915,9 +915,12 @@ def eval_run(
     from devrag.eval import load_test_queries, compute_metrics, compute_grouped_metrics, save_results
     from devrag.retrieve.hybrid_search import search_rank_dedupe
     from devrag.retrieve.query_router import QueryRouter
+    try:
+        test_cases = load_test_queries(Path(queries_file))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     hybrid, reranker, config = _get_search_components()
     router = QueryRouter()
-    test_cases = load_test_queries(Path(queries_file))
     search_results_map: dict[str, list[dict]] = {}
     all_results: list[dict] = []
     for case in test_cases:
@@ -934,8 +937,11 @@ def eval_run(
             expand=False if scope != "all" else expand,
         )
         result_metas = [r.metadata for r in results]
-        search_results_map[query] = result_metas
+        search_results_map[case["case_id"]] = result_metas
         all_results.append({
+            "case_id": case["case_id"],
+            "scope": scope,
+            "filters": filters,
             "query": query,
             "classification": router.classify(query, scope=scope, filters=filters),
             "hop_type": case.get("hop_type", ""),
@@ -995,22 +1001,18 @@ def eval_compare(
     file_b: str = typer.Argument(..., help="Second results file"),
 ):
     """Compare two eval result files."""
-    from devrag.eval import load_results
+    from devrag.eval import comparison_pairs, load_results, result_sources
     results_a = load_results(Path(file_a))
     results_b = load_results(Path(file_b))
     typer.echo(f"File A: {len(results_a)} queries from {file_a}")
     typer.echo(f"File B: {len(results_b)} queries from {file_b}")
-    queries_a = {r["query"] for r in results_a}
-    queries_b = {r["query"] for r in results_b}
-    common = queries_a & queries_b
-    typer.echo(f"Common queries: {len(common)}")
-    for q in sorted(common):
-        ra = next(r for r in results_a if r["query"] == q)
-        rb = next(r for r in results_b if r["query"] == q)
-        files_a = [m.get("file_path", m.get("pr_number", "?")) for m in ra.get("results", [])]
-        files_b = [m.get("file_path", m.get("pr_number", "?")) for m in rb.get("results", [])]
+    pairs = comparison_pairs(results_a, results_b)
+    typer.echo(f"Common queries: {len(pairs)}")
+    for case_id, ra, rb in pairs:
+        files_a = result_sources(ra)
+        files_b = result_sources(rb)
         if files_a != files_b:
-            typer.echo(f"  CHANGED: {q}")
+            typer.echo(f"  CHANGED: {ra['query']} [{case_id}]")
             typer.echo(f"    A: {files_a[:3]}")
             typer.echo(f"    B: {files_b[:3]}")
 
