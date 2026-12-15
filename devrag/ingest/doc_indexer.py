@@ -3,6 +3,7 @@ import hashlib
 import logging
 import re
 from pathlib import Path
+from devrag.ingest.replacement import ReplacementWriter
 from devrag.types import Chunk, DocIndexStats
 from devrag.utils.git import relative_to_repo
 
@@ -152,10 +153,9 @@ def chunk_document(text: str, file_path: str, max_tokens: int = 512, overlap_tok
 class DocIndexer:
     def __init__(self, vector_store, metadata_db, embedder, sparse_encoder, config=None) -> None:
         from devrag.config import DevragConfig
+        self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.vector_store = vector_store
         self.metadata_db = metadata_db
-        self.embedder = embedder
-        self.sparse_encoder = sparse_encoder
         if config is None:
             config = DevragConfig()
         self.doc_config = config.documents
@@ -178,8 +178,9 @@ class DocIndexer:
                 unique_files.append(f)
         stats.files_scanned = len(unique_files)
 
+        pending = self.metadata_db.pending_keys("documents", "")
         for file_path in unique_files:
-            self._safe_index_doc_file(file_path, repo="", incremental=incremental, stats=stats)
+            self._safe_index_doc_file(file_path, repo="", incremental=incremental and str(file_path) not in pending, stats=stats)
         return stats
 
     def index_repo_docs(
@@ -215,6 +216,8 @@ class DocIndexer:
         # Detect removed docs — scoped to this repo and to doc extensions only, so the
         # repo's code files (sharing the same repo namespace) are never deleted here.
         previously_indexed = set(self.metadata_db.get_indexed_files_for_repo(repo_name))
+        pending = self.metadata_db.pending_keys("documents", repo_name)
+        previously_indexed.update(pending)
         removed = {
             p for p in previously_indexed if Path(p).suffix.lower() in DOC_EXTENSIONS
         } - current_paths
@@ -223,17 +226,15 @@ class DocIndexer:
         legacy_paths = {relative_to_repo(Path(p), repo_path) for p in removed if Path(p).is_absolute()}
         for file_path in doc_files:
             self._safe_index_doc_file(
-                file_path, repo=repo_name, incremental=incremental, stats=stats, base_path=repo_path,
+                file_path, repo=repo_name, stats=stats, base_path=repo_path,
+                incremental=incremental and relative_to_repo(file_path, repo_path) not in pending,
                 legacy_path=bool(legacy_paths) and relative_to_repo(file_path, repo_path) in legacy_paths,
             )
 
         for removed_path in removed:
             if stats.files_failed and Path(removed_path).is_absolute():
                 continue
-            old_chunk_ids = self.metadata_db.get_chunks_for_file(removed_path, repo=repo_name)
-            if old_chunk_ids:
-                self.vector_store.delete("documents", old_chunk_ids)
-            self.metadata_db.remove_file(removed_path, repo=repo_name)
+            self.writer.file("documents", repo_name, removed_path, [], None)
             stats.files_removed += 1
 
         return stats
@@ -275,34 +276,24 @@ class DocIndexer:
             stats.files_skipped += 1
             return
 
-        old_ids = self.metadata_db.get_chunks_for_file(rel_path, repo=repo)
         migrating = legacy_path or (repo and state is not None and state[1] != version)
         chunks = chunk_document(
             text=content.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n"),
             file_path=rel_path, repo=repo, max_tokens=self.doc_config.chunk_max_tokens,
             overlap_tokens=self.doc_config.chunk_overlap_tokens,
         )
-        ids = [c.id for c in chunks]
-        if chunks:
-            texts = [c.text for c in chunks]
-            self.vector_store.upsert(
-                collection="documents", ids=ids, embeddings=self.embedder.embed(texts),
-                documents=texts, metadatas=[c.metadata for c in chunks],
-                sparse_embeddings=self.sparse_encoder.encode(texts), wait=True,
-            )
-            if migrating:
-                # Keep the old mapping and version until the replacement is readable.
-                result = self.vector_store.get_by_ids("documents", ids)
-                stored = dict(zip(result.ids, result.documents, strict=True))
-                if stored != dict(zip(ids, texts, strict=True)) or any(
-                    md.get("repo") != repo or md.get("file_path") != rel_path
-                    for md in result.metadatas
-                ):
-                    raise RuntimeError("Could not verify migrated document chunks")
 
-        obsolete = set(old_ids).difference(ids)
-        if obsolete:
-            self.vector_store.delete("documents", sorted(obsolete))
-        self.metadata_db.replace_doc_metadata(rel_path, repo, content_hash, ids, version)
+        def verify():
+            ids = [c.id for c in chunks]
+            result = self.vector_store.get_by_ids("documents", ids)
+            stored = dict(zip(result.ids, result.documents, strict=True))
+            if stored != {c.id: c.text for c in chunks} or any(
+                md.get("repo") != repo or md.get("file_path") != rel_path
+                for md in result.metadatas
+            ):
+                raise RuntimeError("Could not verify migrated document chunks")
+
+        self.writer.file("documents", repo, rel_path, chunks, content_hash, version=version,
+                         verify=verify if migrating and chunks else None)
         stats.files_indexed += 1
         stats.chunks_created += len(chunks)

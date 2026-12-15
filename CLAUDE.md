@@ -125,6 +125,10 @@ Why both: code stored `/home/tom/Projects/lw-manager/internal/ingest/roster.go` 
 
 Already-synced PR/issue chunks are *not* revisited by cursor-based sync, so `backfill_bare_repo_name()` (`devrag/ingest/migrations.py`) rewrites their `repo` payload in place via `QdrantStore.set_payload` at the start of every `sync()`. It is idempotent (after the first run its filter matches nothing) and costs one Qdrant call per collection instead of a re-embed. Verified on the live index: 778 points updated, 0 on re-run.
 
+### Recoverable indexing
+
+`devrag/ingest/replacement.py` serializes replacement by source using striped file locks next to the metadata DB. Encode before staging. SQLite `pending_replacements` records the source identity and previous and desired IDs by collection. On retry, reread the source and include every possibly written ID in cleanup. Pending paths bypass hash skips. Wait for every vector batch before deleting obsolete IDs. Keep the final metadata changes and journal removal in the same isolated transaction. Readers can see mixed versions until retry. Exercise failure recovery with `tests/test_doc_indexer.py`.
+
 ### Document IDs and upgrades
 
 Use a distinct registered name for each repo (`devrag index repo . --name my-repo`). In `devrag/ingest/doc_indexer.py`, `chunk_document(..., repo=...)` passes that name into `_make_doc_chunk_id` for every section and split chunk. The hash includes the repo, relative file path, section path and chunk ordinal. A payload tag alone cannot prevent collisions because Qdrant point IDs and the SQLite `chunk_sources` primary key both derive from the chunk ID. Preserve the standalone hash format for `repo=""`.
@@ -133,7 +137,7 @@ Run `devrag index refresh` with `code.index_docs` enabled to upgrade existing re
 
 1. `MetadataDB.ensure_doc_id_version()` adds `file_hashes.doc_id_version` to older databases when document indexing starts. Opening a database for search must leave this upgrade deferred. Legacy rows and standalone docs use version 0. Repo docs use `_REPO_DOC_ID_VERSION` (currently 1).
 2. Incremental indexing skips a file only when its content hash and ID version both match. Check the hash row even if there are no chunk mappings. A collision can leave the original repo with only its hash, so recovery requires reading the file again.
-3. `_index_doc_file()` waits for Qdrant upserts. During migration it reads back replacement IDs, text, repo and path before deleting obsolete IDs. `replace_doc_metadata()` then commits mappings, hash and version in one SQLite transaction. Qdrant writes are separate, so an interrupted cleanup can temporarily leave both generations visible.
+3. `_index_doc_file()` waits for Qdrant upserts. During migration it reads back replacement IDs, text, repo and path before deleting obsolete IDs. `ReplacementWriter` then commits mappings, hash, version and journal removal in one SQLite transaction. Qdrant writes are separate, so an interrupted cleanup can temporarily leave both generations visible.
 4. Retry a normal refresh after fixing a failure or restoring a missing checkout. The old version keeps unfinished files eligible for migration. Unchanged files already upgraded are skipped.
 
 Run `uv run pytest tests/test_doc_indexer.py tests/test_metadata_db.py` when changing this path. Cover matching README headings across repos, split chunks, legacy collisions, interrupted cleanup, unavailable checkouts and preservation of standalone and code points.
