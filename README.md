@@ -127,10 +127,27 @@ GitHub chunks store the bare repo name in `repo` (with the `owner/name` slug
 kept as `repo_full`), so `--repo dev-rag` matches code, docs, PRs and issues
 alike.
 
-Upgrading from an older index needs no manual `reindex`: the next
-`devrag index repo` / `index refresh` per repo removes the old absolute-path
-chunks and rewrites them, and PR/issue payloads are migrated in place at the
-start of the next `index prs` / `index issues` run.
+**Use a distinct registered name for each repo.** Document chunk IDs include
+that name, so two repos can each have a `README.md` with a `Setup` heading
+without overwriting each other. If two checkouts share a directory name,
+give each a different `--name` when running `devrag index repo`.
+
+#### Upgrading an existing index
+
+Run `devrag index refresh` with `code.index_docs` enabled (the default).
+The first refresh re-embeds each repo's documents once, even when the files
+are unchanged. This recovers previously overwritten sections from disk.
+A normal incremental refresh is enough. Standalone documents indexed with
+`devrag index docs` keep their existing IDs.
+
+DevRAG verifies replacement chunks before removing the old ones. If a file
+fails or a checkout is unavailable, fix the error or restore the checkout
+and run the same refresh again. Successfully migrated files are skipped
+unless their contents change.
+
+The refresh also converts older absolute paths for code and repo docs to
+repo-relative paths. GitHub PR and issue payloads are updated in place on
+the next `devrag index prs` or `devrag index issues` run.
 
 ### Freshness
 
@@ -287,7 +304,8 @@ indexed as single chunks; loose channel chatter is grouped into time-window chun
 > than silently indexing nothing. Credentials are read from env vars only and never stored
 > in config files.
 
-Code indexing is **incremental** — file content hashes are tracked in SQLite, so unchanged files are skipped on re-index.
+Code and document indexing are **incremental** by default. DevRAG checks file
+hashes in SQLite and, for repo docs, the [document ID version](#upgrading-an-existing-index).
 
 ### Other Commands
 
