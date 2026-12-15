@@ -269,7 +269,8 @@ class DocIndexer:
         """
         rel_path = relative_to_repo(file_path, base_path)
         content = file_path.read_bytes()
-        content_hash = hashlib.sha256(content).hexdigest()
+        chunker = (1, self.doc_config.chunk_max_tokens, self.doc_config.chunk_overlap_tokens)
+        content_hash = hashlib.sha256(repr(chunker).encode() + content).hexdigest()
         version = _REPO_DOC_ID_VERSION if repo else 0
         state = self.metadata_db.get_doc_state(rel_path, repo)
         if incremental and state == (content_hash, version):

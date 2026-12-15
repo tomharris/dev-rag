@@ -775,6 +775,19 @@ failure preserves the previous version for retry.
 
 DevRAG respects `.gitignore` by default. For additional exclusions specific to the index, create a `.devragignore` file. It uses full `.gitignore` syntax — directory patterns (`docs/internal/`), anchoring, `**`, and `!` negation all work — and applies to both code and docs indexing. Unlike `.gitignore`, it can also exclude files that are tracked by git.
 
+### Index compatibility
+
+The CLI and MCP pair SQLite with a generation in the Qdrant
+`devrag_index_manifest` collection. Back up and restore both stores together.
+For a legacy index, changed embedding settings, changed remote chunk settings
+or an interrupted reset, stop writers and verify the configured Qdrant target.
+Back up both stores before running `devrag reindex --all`. This clears indexed
+data and cursors, then rebuilds registered checkouts. Repeat standalone docs
+and external sync commands with the required history ranges. Restart MCP.
+
+Code and document chunk settings apply on the next incremental scan.
+Ranking changes need no rebuild.
+
 ## Deployment Modes
 
 DevRAG uses Qdrant as its vector store. You can run it either embedded (local filesystem, no server needed) or against a Qdrant server.

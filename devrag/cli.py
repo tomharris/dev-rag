@@ -867,7 +867,7 @@ def reindex(
 
     from devrag.utils.locks import repo_lock
     config = load_config(project_dir=Path.cwd())
-    store = QdrantStore.from_config(config)
+    store = QdrantStore.from_config(config) if name else QdrantStore.from_config(config, rebuild=True)
     db_dir = Path("~/.local/share/devrag").expanduser()
     db_dir.mkdir(parents=True, exist_ok=True)
     meta = MetadataDB(str(db_dir / "metadata.db"))
@@ -900,6 +900,7 @@ def reindex(
     meta.reset_all(keep_registry=True)
     for coll in ALL_COLLECTIONS:
         store.delete_collection(coll)
+    store.finish_rebuild(config)
     typer.echo("Cleared all indexes and sync cursors.")
 
     if repos:
