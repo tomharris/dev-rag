@@ -144,3 +144,35 @@ def test_chunk_pr_keeps_the_full_slug_alongside_the_bare_name():
     chunks = chunk_pr(_make_pr(), [], [], repo="acme/backend")
     assert chunks[0].metadata["repo"] == "backend"
     assert chunks[0].metadata["repo_full"] == "acme/backend"
+
+
+def test_pr_repair_is_scoped_and_preserves_cursor(tmp_dir, vector_store, sparse_encoder, frozen_now, monkeypatch):
+    from devrag.stores.metadata_db import MetadataDB
+    meta = MetadataDB(str(tmp_dir / "meta.db"))
+    github, embed = MagicMock(), MagicMock()
+    embed.embed.side_effect = lambda texts: [[0.1] * 768 for _ in texts]
+    github.list_prs.return_value = [_make_pr()]
+    github.get_pr_files.return_value = [_make_file()]
+    github.get_pr_comments.return_value = [_make_comment()]
+    sync = PRIndexer(vector_store, meta, embed, sparse_encoder, github).sync
+    repo = "one/api"
+    sync(repo)
+    sync("two/api")
+    cursor = meta.get_pr_sync_cursor(repo)
+    github.list_prs.return_value = [_make_pr(updated_at="2026-03-04T10:00:00Z")]
+    with monkeypatch.context() as patch:
+        patch.setattr(vector_store, "delete", MagicMock(side_effect=RuntimeError))
+        github.get_pr_files.return_value = []
+        with pytest.raises(RuntimeError):
+            sync(repo)
+    assert meta.get_pr_sync_cursor(repo) == cursor
+    assert len(meta.get_chunks_for_pr(repo, 1)) == 3
+    meta.delete_chunks_for_pr(repo, 1)
+    github.get_pr_comments.return_value = []
+    sync(repo, repair=True)
+    assert meta.get_pr_sync_cursor(repo) == cursor
+    assert not meta.pending_keys("pr", repo)
+    assert len(meta.get_chunks_for_pr(repo, 1)) == 1
+    assert len(meta.get_chunks_for_pr("two/api", 1)) == 3
+    assert vector_store.count("pr_diffs") == 3
+    assert vector_store.count("pr_discussions") == 1

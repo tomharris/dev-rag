@@ -64,6 +64,20 @@ class JiraClient:
             if not next_page_token:
                 break
 
+    def get_comments(self, key: str) -> list[dict]:
+        """Fetch a complete comment set when JQL search truncated the field."""
+        comments = []
+        while True:
+            page = self._request("GET", f"issue/{key}/comment",
+                                 params={"startAt": len(comments), "maxResults": 100}).json()
+            if page["startAt"] != len(comments):
+                raise ValueError(f"Unexpected comment offset for {key}")
+            comments.extend(page["comments"])
+            if len(comments) == page["total"]:
+                return comments
+            if not page["comments"] or len(comments) > page["total"]:
+                raise ValueError(f"Incomplete comment set for {key}")
+
     @staticmethod
     def adf_to_text(adf: dict | str | None) -> str:
         """Recursively extract text from Atlassian Document Format JSON.
