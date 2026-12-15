@@ -230,3 +230,12 @@ def test_throttle_applies_to_retries(monkeypatch):
     monkeypatch.setattr(client, "_throttle", lambda: ticks.__setitem__("n", ticks["n"] + 1))
     client.auth_test()
     assert ticks["n"] == calls["n"] == 2
+
+
+@respx.mock
+@pytest.mark.parametrize("payload", [{"has_more": True, "messages": [{"ts": "20"}]}, {}])
+def test_partial_history_is_never_a_complete_inventory(payload):
+    respx.post(f"{API}/conversations.history").respond(json={"ok": True, **payload})
+    client = SlackClient(token="xoxc-test", cookie="xoxd-test")
+    with pytest.raises(SlackError, match="Incomplete conversations.history"):
+        list(client.conversations_history("C1"))
