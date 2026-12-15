@@ -151,8 +151,8 @@ the next `devrag index prs` or `devrag index issues` run.
 
 ### Recovering interrupted indexing
 
-If document indexing stops mid-write, rerun the same indexing command. For
-repo docs, a normal `devrag index refresh` also works. DevRAG rereads the file
+If code or document indexing stops mid-write, rerun the same indexing command. For
+repo files, a normal `devrag index refresh` also works. DevRAG rereads the file
 even if its contents reverted to the previous hash. Searches may temporarily
 show a mix of old and new chunks until the retry completes.
 
@@ -759,6 +759,12 @@ security find-certificate -a -p -c "<your proxy CA name>" \
 (or in Keychain Access → select the root CA → File → Export Items → `.pem`). The Ollama embedder talks to localhost and is unaffected.
 
 ### File Exclusion
+
+Emptying a source file removes its searchable chunks. Excluded files and files
+above `code.max_file_bytes` also lose their old results. Raising the limit
+makes them eligible on the next incremental scan. A read, parser or embedding
+failure preserves the previous version for retry.
+
 
 DevRAG respects `.gitignore` by default. For additional exclusions specific to the index, create a `.devragignore` file. It uses full `.gitignore` syntax — directory patterns (`docs/internal/`), anchoring, `**`, and `!` negation all work — and applies to both code and docs indexing. Unlike `.gitignore`, it can also exclude files that are tracked by git.
 

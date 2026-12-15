@@ -1446,3 +1446,59 @@ def test_indexer_embeds_context_but_stores_raw_code(tmp_dir, indexer_deps):
     off = CodeIndexer(store, meta, embedder, sparse_encoder, config=CodeConfig(embed_context=False))
     off._index_chunks([chunk], "main.py", "hash", repo="demo")
     assert embedder.embed.call_args[0][0] == ["def hello():\n    return 1\n"]
+
+
+def test_empty_and_size_changes_replace_only_the_target_repo(tmp_dir, indexer_deps):
+    store, meta, *_ = indexer_deps
+    root = tmp_dir / "checkout"
+    root.mkdir()
+    path = root / "app.py"
+    source = "def example(): return 1\n"
+    path.write_text(source)
+    indexer = CodeIndexer(*indexer_deps)
+    for name in ("one", "two"):
+        indexer.index_repo(root, repo_name=name)
+    path.write_text("")
+    assert indexer.index_repo(root, True, "one").files_empty == 1
+    assert not meta.get_chunks_for_file("app.py", "one")
+    assert store.count("code_chunks") == 1
+    assert indexer.index_repo(root, True, "one").files_skipped == 1
+    path.write_text(source)
+    indexer.index_repo(root, True, "one")
+    small = CodeIndexer(*indexer_deps, config=CodeConfig(max_file_bytes=5))
+    assert small.index_repo(root, True, "one").files_empty == 1
+    assert not meta.get_file_hash("app.py", "one")
+    assert indexer.index_repo(root, True, "one").files_indexed == 1
+    path.unlink()
+    assert indexer.index_repo(root, True, "one").files_removed == 1
+    assert store.count("code_chunks") == 1
+    assert meta.get_chunks_for_file("app.py", "two")
+
+
+@pytest.mark.parametrize("failure", ["read", "parser", "parse", "embed"])
+def test_failed_code_update_keeps_previous_version(tmp_dir, indexer_deps, failure):
+    store, meta, embed, _ = indexer_deps
+    root = tmp_dir / "repo"
+    root.mkdir()
+    path = root / "app.py"
+    path.write_text("def old(): return 1")
+    indexer = CodeIndexer(*indexer_deps)
+    indexer.index_repo(root)
+    old = meta.get_chunks_for_file("app.py", "repo")
+    digest = meta.get_file_hash("app.py", "repo")
+    path.write_text("def new(): return 2")
+    parser = MagicMock()
+    parser.parse.side_effect = RuntimeError("parse")
+    failures = {
+        "read": patch.object(Path, "read_bytes", side_effect=OSError("read")),
+        "parser": patch.object(code_indexer_mod.tslp, "get_language", side_effect=RuntimeError("missing")),
+        "parse": patch.object(code_indexer_mod, "Parser", return_value=parser),
+        "embed": patch.object(embed, "embed", side_effect=RuntimeError("embed")),
+    }
+    with patch.dict(code_indexer_mod._parser_cache, clear=True), failures[failure]:
+        assert indexer.index_repo(root, True).files_failed == 1
+    assert meta.get_file_hash("app.py", "repo") == digest
+    assert meta.get_chunks_for_file("app.py", "repo") == old
+    assert store.get_by_ids("code_chunks", old).ids == old
+    assert indexer.index_repo(root, True).files_indexed == 1
+    assert not store.get_by_ids("code_chunks", old).ids

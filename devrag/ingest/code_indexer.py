@@ -10,6 +10,7 @@ import tree_sitter_language_pack as tslp
 from tree_sitter import Node, Parser
 
 from devrag.config import CodeConfig
+from devrag.ingest.replacement import ReplacementWriter
 from devrag.stores.metadata_db import MetadataDB
 from devrag.stores.qdrant_store import QdrantStore
 from devrag.types import Chunk, IndexStats
@@ -647,6 +648,7 @@ def extract_chunks_from_file(
     index_file_headers: bool = True,
     stored_path: str = "",
     index_module_body: bool = True,
+    *, source: bytes | None = None, strict: bool = False,
 ) -> list[Chunk]:
     """Parse *file_path* with tree-sitter and return a list of Chunks.
 
@@ -656,7 +658,8 @@ def extract_chunks_from_file(
     in a PR diff. Defaults to `str(file_path)` for direct callers.
 
     Returns an empty list for unsupported file types, parse errors, or files
-    larger than *max_file_bytes* (0 disables the cap).
+    larger than *max_file_bytes* (0 disables the cap). The indexer supplies
+    the same bytes it hashed and sets strict to propagate extraction failures.
     """
     suffix = file_path.suffix.lower()
     # Keep original suffix for lookup (e.g. .R vs .r)
@@ -668,12 +671,14 @@ def extract_chunks_from_file(
 
     parser = _get_parser(language)
     if parser is None:
+        if strict:
+            raise RuntimeError(f"No parser available for {language}")
         return []
 
     try:
         # stat() before read_bytes() so a multi-megabyte generated file is
         # never loaded into memory just to be discarded.
-        if max_file_bytes:
+        if source is None and max_file_bytes:
             size = file_path.stat().st_size
             if size > max_file_bytes:
                 logger.info(
@@ -681,21 +686,25 @@ def extract_chunks_from_file(
                     file_path, size, max_file_bytes,
                 )
                 return []
-        source = file_path.read_bytes()
+        if source is None:
+            source = file_path.read_bytes()
     except OSError as exc:
+        if strict:
+            raise
         logger.warning("Cannot read %s: %s", file_path, exc)
         return []
 
     # Strip a UTF-8 BOM before parsing: .NET source is routinely BOM'd and the
     # U+FEFF otherwise leads the first chunk's text and its signature line.
-    # Only column numbers shift, not line numbers, and _hash_file reads the
-    # raw bytes independently.
+    # Only column numbers shift. Hashes cover the original bytes.
     if source.startswith(b"\xef\xbb\xbf"):
         source = source[3:]
 
     try:
         tree = parser.parse(source)
     except Exception as exc:
+        if strict:
+            raise
         logger.warning("Parse error for %s: %s", file_path, exc)
         return []
 
@@ -1211,10 +1220,8 @@ class CodeIndexer:
         sparse_encoder: Any,
         config: CodeConfig | None = None,
     ) -> None:
-        self._store = store
         self._meta = meta
-        self._embedder = embedder
-        self._sparse_encoder = sparse_encoder
+        self._writer = ReplacementWriter(store, meta, embedder, sparse_encoder)
         self._config = config or CodeConfig()
 
     # ------------------------------------------------------------------
@@ -1234,7 +1241,11 @@ class CodeIndexer:
         """
         repo_name = repo_name or repo_path.name
 
+        if not repo_path.is_dir():
+            raise FileNotFoundError(repo_path)
         self._meta.register_repo(repo_name, str(repo_path))
+        self._meta.ensure_doc_id_version()
+        pending = self._meta.pending_keys(_COLLECTION, repo_name)
         # Read before the scan: a commit made during it may not be fully indexed.
         commit = head_commit(repo_path)
 
@@ -1267,10 +1278,14 @@ class CodeIndexer:
             p for p in previously_indexed
             if Path(p).suffix.lower() in LANGUAGE_EXTENSIONS or Path(p).suffix in LANGUAGE_EXTENSIONS
         }
-        removed = previously_code - current_paths
+        removed = (previously_code | pending) - current_paths
         for removed_path in removed:
-            self._remove_file(removed_path, repo=repo_name)
-            stats.files_removed += 1
+            try:
+                self._writer.file(_COLLECTION, repo_name, removed_path, [], None)
+                stats.files_removed += 1
+            except Exception as exc:
+                stats.files_failed += 1
+                logger.warning("Failed to remove %s: %s", removed_path, exc)
 
         # Index / skip each file. A single file's failure (e.g. an embed 400 on
         # an oversized chunk) is logged and counted, not propagated — otherwise
@@ -1280,9 +1295,16 @@ class CodeIndexer:
         for file_path in supported_files:
             str_path = rel_paths[file_path]
             try:
-                file_hash = self._hash_file(file_path)
-
-                if incremental:
+                cap = self._config.max_file_bytes
+                if cap and file_path.stat().st_size > cap:
+                    # Do not cache exclusions. Raising the cap must reconsider this file.
+                    if str_path in previously_code or str_path in pending:
+                        self._writer.file(_COLLECTION, repo_name, str_path, [], None)
+                    stats.files_empty += 1
+                    continue
+                source = file_path.read_bytes()
+                file_hash = hashlib.sha256(source).hexdigest()
+                if incremental and str_path not in pending:
                     stored_hash = self._meta.get_file_hash(str_path, repo=repo_name)
                     if stored_hash == file_hash:
                         stats.files_skipped += 1
@@ -1290,6 +1312,7 @@ class CodeIndexer:
 
                 chunks = extract_chunks_from_file(
                     file_path,
+                    source=source, strict=True,
                     max_tokens=self._config.chunk_max_tokens,
                     repo_name=repo_name,
                     max_file_bytes=self._config.max_file_bytes,
@@ -1299,14 +1322,12 @@ class CodeIndexer:
                     stored_path=str_path,
                     index_module_body=self._config.index_module_body,
                 )
-                if not chunks:
+                count = self._index_chunks(chunks, str_path, file_hash, repo=repo_name)
+                if count:
+                    stats.files_indexed += 1
+                    stats.chunks_created += count
+                else:
                     stats.files_empty += 1
-                    logger.info("No chunks extracted from %s", file_path)
-                    continue
-
-                self._index_chunks(chunks, str_path, file_hash, repo=repo_name)
-                stats.files_indexed += 1
-                stats.chunks_created += len(chunks)
             except Exception as exc:
                 stats.files_failed += 1
                 logger.warning("Failed to index %s: %s", file_path, exc)
@@ -1318,71 +1339,12 @@ class CodeIndexer:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _hash_file(self, file_path: Path) -> str:
-        h = hashlib.sha256()
-        h.update(file_path.read_bytes())
-        return h.hexdigest()
-
-    def _remove_file(self, file_path: str, repo: str = "") -> None:
-        chunk_ids = self._meta.get_chunks_for_file(file_path, repo=repo)
-        if chunk_ids:
-            self._store.delete(_COLLECTION, chunk_ids)
-        self._meta.remove_file(file_path, repo=repo)
-
-    def _index_chunks(
-        self,
-        chunks: list[Chunk],
-        file_path: str,
-        file_hash: str,
-        repo: str = "",
-    ) -> None:
-        chunks = [c for c in chunks if c.text.strip()]
-        if not chunks:
-            return
-
-        # Remove old chunks for this file first (handles re-indexing)
-        old_chunk_ids = self._meta.get_chunks_for_file(file_path, repo=repo)
-        if old_chunk_ids:
-            self._store.delete(_COLLECTION, old_chunk_ids)
-            self._meta.remove_file(file_path, repo=repo)
-
-        # Deduplicate by chunk ID (keep last occurrence) as safety net
-        seen: dict[str, int] = {}
-        for i, c in enumerate(chunks):
-            seen[c.id] = i
-        if len(seen) < len(chunks):
-            chunks = [chunks[i] for i in sorted(seen.values())]
-
-        texts = [c.text for c in chunks]
-        # Embed with a location line ahead of the code; store the code as is,
-        # so results and get_chunk show exactly what is in the file.
+    def _index_chunks(self, chunks: list[Chunk], file_path: str, file_hash: str,
+                      repo: str = "") -> int:
+        # An empty successful extraction still replaces the old inventory.
+        chunks = list({c.id: c for c in chunks if c.text.strip()}.values())
+        index_texts = None
         if self._config.embed_context:
             index_texts = [contextual_text(c.text, c.metadata) for c in chunks]
-        else:
-            index_texts = texts
-        embeddings = self._embedder.embed(index_texts)
-        sparse_embeddings = self._sparse_encoder.encode(index_texts)
-
-        ids = [c.id for c in chunks]
-        metadatas = [c.metadata for c in chunks]
-
-        self._store.upsert(
-            collection=_COLLECTION,
-            ids=ids,
-            embeddings=embeddings,
-            documents=texts,
-            metadatas=metadatas,
-            sparse_embeddings=sparse_embeddings,
-            wait=False,
-        )
-
-        for chunk in chunks:
-            self._meta.set_chunk_source(
-                chunk_id=chunk.id,
-                file_path=file_path,
-                line_start=chunk.metadata.get("line_start", 0),
-                line_end=chunk.metadata.get("line_end", 0),
-                repo=repo,
-            )
-
-        self._meta.set_file_hash(file_path, file_hash, repo=repo)
+        self._writer.file(_COLLECTION, repo, file_path, chunks, file_hash, index_texts=index_texts)
+        return len(chunks)
