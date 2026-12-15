@@ -6,6 +6,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from devrag.ingest.doc_indexer import CHARS_PER_TOKEN
+from devrag.ingest.replacement import ReplacementWriter, Source
 from devrag.types import Chunk, SlackSyncStats
 from devrag.utils.slack_client import SlackAuthError, SlackClient
 
@@ -180,10 +181,8 @@ class SlackIndexer:
         gap_minutes: int = 30,
         max_reply_workers: int = 2,
     ) -> None:
-        self.vector_store = vector_store
+        self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.metadata_db = metadata_db
-        self.embedder = embedder
-        self.sparse_encoder = sparse_encoder
         self.slack = slack_client
         self.chunk_max_tokens = chunk_max_tokens
         self.chunk_overlap_tokens = chunk_overlap_tokens
@@ -224,7 +223,10 @@ class SlackIndexer:
                 stats.channels_errored += 1
                 continue
 
-            if not history:
+            # Slack's oldest boundary is exclusive, even on overlapping retries.
+            if cursor:
+                history = [m for m in history if float(m["ts"]) > float(cursor)]
+            if not history and not self.metadata_db.pending_keys("slack", channel_id):
                 stats.channels_skipped += 1
                 continue
 
@@ -248,47 +250,37 @@ class SlackIndexer:
                                 "Failed to fetch replies for thread %s in %s: %s",
                                 ts, channel_id, exc,
                             )
-                            # Fall back to just the root message
-                            replies_map[ts] = [msg for msg in history if msg.get("ts") == ts]
+                if any(len(replies_map.get(m["ts"], [])) <= m["reply_count"]
+                       for m in threaded_messages):
+                    stats.channels_errored += 1
+                    continue
 
             chunks = chunk_slack_channel(
                 channel, history, replies_map, user_map,
                 gap_minutes=self.gap_minutes, max_tokens=self.chunk_max_tokens,
             )
-            if not chunks:
-                stats.channels_skipped += 1
-                continue
+            newest = max((m["ts"] for m in history), key=float, default=cursor)
 
-            # Idempotent reconciliation: drop chunks from prior runs whose keys no
-            # longer exist (e.g. a window whose boundary shifted), then upsert.
-            old_ids = self.metadata_db.get_chunks_for_slack_channel(channel_id)
-            current_ids = {c.id for c in chunks}
-            stale_ids = [cid for cid in old_ids if cid not in current_ids]
-            if stale_ids:
-                self.vector_store.delete(COLLECTION, stale_ids)
-                self.metadata_db.delete_slack_chunk_sources(stale_ids)
+            def inventory():
+                # Completed windows precede the cursor. Only a full sweep owns them.
+                ids = [] if cursor else self.metadata_db.get_chunks_for_slack_channel(channel_id)
+                return {COLLECTION: ids}
 
-            texts = [c.text for c in chunks]
-            embeddings = self.embedder.embed(texts)
-            sparse_embeddings = self.sparse_encoder.encode(texts)
-            self.vector_store.upsert(
-                collection=COLLECTION,
-                ids=[c.id for c in chunks],
-                embeddings=embeddings,
-                documents=texts,
-                metadatas=[c.metadata for c in chunks],
-                sparse_embeddings=sparse_embeddings,
-                wait=False,
+            def commit(conn):
+                if not cursor:
+                    conn.execute("DELETE FROM slack_chunk_sources WHERE channel_id=?", (channel_id,))
+                conn.executemany("INSERT OR REPLACE INTO slack_chunk_sources VALUES (?,?)",
+                                 [(c.id, channel_id) for c in chunks])
+                if newest:
+                    conn.execute("INSERT OR REPLACE INTO slack_sync_cursors VALUES (?,?)",
+                                 (channel_id, newest))
+
+            self.writer.replace(
+                Source("slack", channel_id, cursor or ""), {COLLECTION: chunks},
+                inventory=inventory, commit=commit,
             )
-            chunk_sources = [(c.id, channel_id) for c in chunks]
-            self.metadata_db.set_slack_chunk_sources_batch(chunk_sources)
-
             stats.threads_indexed += sum(1 for c in chunks if c.metadata["chunk_type"] == "slack_thread")
             stats.windows_indexed += sum(1 for c in chunks if c.metadata["chunk_type"] == "slack_window")
             stats.chunks_created += len(chunks)
-
-            newest_ts = max(history, key=lambda m: float(m.get("ts", "0"))).get("ts", "")
-            if newest_ts:
-                self.metadata_db.set_slack_sync_cursor(channel_id, newest_ts)
 
         return stats

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from devrag.ingest.doc_indexer import CHARS_PER_TOKEN
+from devrag.ingest.replacement import ReplacementWriter, Source
 from devrag.types import Chunk, SessionSyncStats
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,7 @@ def _assistant_text(message: dict) -> str:
     return "\n\n".join(p for p in parts if p).strip()
 
 
-def chunk_session_file(path: Path, max_tokens: int = 512) -> list[Chunk]:
+def chunk_session_file(path: Path, max_tokens: int = 512, *, strict: bool = False) -> list[Chunk]:
     """Parse a Claude Code JSONL session file into user/assistant exchange chunks."""
     max_chars = max_tokens * CHARS_PER_TOKEN
     project_dir = path.parent.name
@@ -82,6 +83,8 @@ def chunk_session_file(path: Path, max_tokens: int = 512) -> list[Chunk]:
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
+        if strict:
+            raise
         logger.warning("Cannot read session %s: %s", path, exc)
         return []
 
@@ -93,6 +96,8 @@ def chunk_session_file(path: Path, max_tokens: int = 512) -> list[Chunk]:
         try:
             entries.append(json.loads(line))
         except json.JSONDecodeError:
+            if strict:
+                raise
             continue
 
     chunks: list[Chunk] = []
@@ -164,10 +169,8 @@ class SessionsIndexer:
         chunk_max_tokens: int = 512,
         backfill_days: int = 60,
     ) -> None:
-        self.vector_store = vector_store
+        self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.metadata_db = metadata_db
-        self.embedder = embedder
-        self.sparse_encoder = sparse_encoder
         self.logs_dir = logs_dir
         self.chunk_max_tokens = chunk_max_tokens
         self.backfill_days = backfill_days
@@ -177,7 +180,7 @@ class SessionsIndexer:
             return []
         return [
             p for p in self.logs_dir.rglob("*.jsonl")
-            if p.is_file() and p.stat().st_mtime > cutoff_mtime
+            if p.is_file() and p.stat().st_mtime >= cutoff_mtime
         ]
 
     def sync(self, since_days: int | None = None) -> SessionSyncStats:
@@ -193,6 +196,9 @@ class SessionsIndexer:
 
         latest_mtime = cutoff
         files = self._discover_files(cutoff)
+        if cursor and since_days is None:
+            ties = self.metadata_db.sessions_at(cutoff)
+            files = [p for p in files if p.stem not in ties or p.stat().st_mtime > cutoff]
         stats.files_scanned = len(files)
         seen_sessions: set[str] = set()
 
@@ -201,37 +207,26 @@ class SessionsIndexer:
             if mtime > latest_mtime:
                 latest_mtime = mtime
 
-            chunks = chunk_session_file(path, max_tokens=self.chunk_max_tokens)
+            chunks = chunk_session_file(path, max_tokens=self.chunk_max_tokens, strict=True)
+            session_id = path.stem
+
+            def commit(conn):
+                conn.execute("DELETE FROM session_chunk_sources WHERE cursor_key=? AND session_id=?",
+                             (CURSOR_KEY, session_id))
+                conn.executemany("INSERT INTO session_chunk_sources VALUES (?,?,?)",
+                                 [(c.id, CURSOR_KEY, session_id) for c in chunks])
+                conn.execute("INSERT OR REPLACE INTO session_mtimes VALUES (?,?)", (session_id, mtime))
+
+            self.writer.replace(
+                Source("session", CURSOR_KEY, session_id), {COLLECTION: chunks},
+                inventory=lambda: {COLLECTION: self.metadata_db.get_chunks_for_session(
+                    CURSOR_KEY, session_id)},
+                commit=commit,
+            )
             if not chunks:
                 stats.files_skipped += 1
                 continue
-
-            session_id = str(chunks[0].metadata["session_id"])
             seen_sessions.add(session_id)
-
-            # Drop stale chunks from previous runs where turn_index may have shifted.
-            old_ids = self.metadata_db.get_chunks_for_session(CURSOR_KEY, session_id)
-            current_ids = {c.id for c in chunks}
-            stale_ids = [cid for cid in old_ids if cid not in current_ids]
-            if stale_ids:
-                self.vector_store.delete(COLLECTION, stale_ids)
-                self.metadata_db.delete_session_chunk_sources(stale_ids)
-
-            texts = [c.text for c in chunks]
-            embeddings = self.embedder.embed(texts)
-            sparse_embeddings = self.sparse_encoder.encode(texts)
-            self.vector_store.upsert(
-                collection=COLLECTION,
-                ids=[c.id for c in chunks],
-                embeddings=embeddings,
-                documents=texts,
-                metadatas=[c.metadata for c in chunks],
-                sparse_embeddings=sparse_embeddings,
-                wait=False,
-            )
-            chunk_sources = [(c.id, CURSOR_KEY, session_id) for c in chunks]
-            self.metadata_db.set_session_chunk_sources_batch(chunk_sources)
-
             stats.files_indexed += 1
             stats.chunks_created += len(chunks)
 
