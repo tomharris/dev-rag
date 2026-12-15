@@ -149,6 +149,13 @@ The refresh also converts older absolute paths for code and repo docs to
 repo-relative paths. GitHub PR and issue payloads are updated in place on
 the next `devrag index prs` or `devrag index issues` run.
 
+### Recovering interrupted indexing
+
+If document indexing stops mid-write, rerun the same indexing command. For
+repo docs, a normal `devrag index refresh` also works. DevRAG rereads the file
+even if its contents reverted to the previous hash. Searches may temporarily
+show a mix of old and new chunks until the retry completes.
+
 ### Freshness
 
 Code and repo-doc results whose file changed or disappeared since it was indexed

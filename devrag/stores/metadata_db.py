@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
+from contextlib import closing, contextmanager
+from filelock import FileLock
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +18,7 @@ class RepoState:
 
 class MetadataDB:
     def __init__(self, db_path: str) -> None:
+        self._path = Path(db_path).resolve()
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -264,6 +269,8 @@ class MetadataDB:
         return [(r[0], r[1]) for r in rows]
 
     def remove_repo(self, repo: str) -> None:
+        self.ensure_replacements()
+        self._conn.execute("DELETE FROM pending_replacements WHERE scope=? AND kind IN ('documents','code_chunks')", (repo,))
         self._conn.execute("DELETE FROM chunk_sources WHERE repo = ?", (repo,))
         self._conn.execute("DELETE FROM file_hashes WHERE repo = ?", (repo,))
         self._conn.execute("DELETE FROM code_repos WHERE repo = ?", (repo,))
@@ -271,7 +278,9 @@ class MetadataDB:
 
     def reset_all(self) -> None:
         """Clear all index state: chunks, cursors, file hashes, repos. Preserves query_metrics."""
+        self.ensure_replacements()
         self._conn.executescript("""
+            DELETE FROM pending_replacements;
             DELETE FROM chunk_sources;
             DELETE FROM file_hashes;
             DELETE FROM code_repos;
@@ -309,22 +318,68 @@ class MetadataDB:
             (repo, file_path),
         ).fetchone()
 
-    def replace_doc_metadata(self, file_path: str, repo: str, content_hash: str,
-                             chunk_ids: list[str], id_version: int) -> None:
-        """Commit the new mappings and their ID version together after vector verification."""
-        with self._conn:
-            self._conn.execute(
-                "DELETE FROM chunk_sources WHERE repo = ? AND file_path = ?", (repo, file_path)
-            )
-            self._conn.executemany(
-                "INSERT INTO chunk_sources (chunk_id, repo, file_path, line_start, line_end) "
-                "VALUES (?, ?, ?, 0, 0)",
-                [(chunk_id, repo, file_path) for chunk_id in chunk_ids],
-            )
-            self._conn.execute(
-                "INSERT OR REPLACE INTO file_hashes (repo, file_path, hash, doc_id_version) "
-                "VALUES (?, ?, ?, ?)", (repo, file_path, content_hash, id_version),
-            )
+    def ensure_replacements(self) -> None:
+        # Lazy creation keeps query-only clients compatible with legacy stores.
+        self._conn.execute("""CREATE TABLE IF NOT EXISTS pending_replacements (
+            kind TEXT, scope TEXT, source_key TEXT, previous TEXT, desired TEXT,
+            PRIMARY KEY (kind, scope, source_key))""")
+
+    def replacement_lock(self, identity):
+        # Bound lock-file growth while serializing identical sources across processes.
+        stripe = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:2]
+        return FileLock(str(self._path.parent / f".replacement-{stripe}.lock"))
+
+    def pending_keys(self, kind: str, scope: str) -> set[str]:
+        self.ensure_replacements()
+        return {row[0] for row in self._conn.execute(
+            "SELECT source_key FROM pending_replacements WHERE kind=? AND scope=?", (kind, scope)
+        )}
+
+    @contextmanager
+    def _write_transaction(self):
+        # Don't share a commit boundary with MCP metrics or another indexing thread.
+        with closing(sqlite3.connect(self._path, timeout=30)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def stage_replacement(self, identity, previous, desired):
+        self.ensure_replacements()
+        with self._write_transaction() as conn:
+            row = conn.execute(
+                "SELECT previous, desired FROM pending_replacements "
+                "WHERE kind=? AND scope=? AND source_key=?", identity,
+            ).fetchone()
+            if row:
+                # A prior attempt may have stopped between any two batches.
+                for snapshot in row:
+                    for name, ids in json.loads(snapshot).items():
+                        previous[name] = sorted(set(previous.get(name, ())).union(ids))
+            conn.execute("INSERT OR REPLACE INTO pending_replacements VALUES (?,?,?,?,?)",
+                         (*identity, json.dumps(previous), json.dumps(desired)))
+        return previous
+
+    def finish_replacement(self, identity, commit):
+        with self._write_transaction() as conn:
+            commit(conn)
+            conn.execute("DELETE FROM pending_replacements WHERE kind=? AND scope=? AND source_key=?",
+                         identity)
+
+    @staticmethod
+    def write_file(conn, repo, path, digest, chunks, version):
+        conn.execute("DELETE FROM chunk_sources WHERE repo=? AND file_path=?", (repo, path))
+        if digest is None:
+            conn.execute("DELETE FROM file_hashes WHERE repo=? AND file_path=?", (repo, path))
+            return
+        conn.executemany(
+            "INSERT INTO chunk_sources (chunk_id, repo, file_path, line_start, line_end) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(c.id, repo, path, c.metadata.get("line_start", 0), c.metadata.get("line_end", 0))
+             for c in chunks],
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO file_hashes (repo, file_path, hash, doc_id_version) "
+            "VALUES (?, ?, ?, ?)", (repo, path, digest, version),
+        )
 
     def remove_file(self, file_path: str, repo: str = "") -> None:
         self._conn.execute(

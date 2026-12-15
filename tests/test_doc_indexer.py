@@ -389,3 +389,58 @@ def test_retry_after_interrupted_legacy_deletion(tmp_dir, repo_doc_deps, monkeyp
     assert store.count("documents") == 1
     assert not store.get_by_ids("documents", ["legacy"]).ids
     assert indexer.index_repo_docs(root, "repo").files_skipped == 1
+
+
+@pytest.mark.parametrize("failure", ["embed", "batch", "commit"])
+def test_recover_document_after_restart(tmp_dir, repo_doc_deps, monkeypatch, failure):
+    store, meta, embedder, sparse = repo_doc_deps
+    root = tmp_dir / "repo"
+    root.mkdir()
+    path = root / "guide.md"
+    original = "# A\nfirst\n# B\nsecond"
+    path.write_text(original)
+    indexer = DocIndexer(*repo_doc_deps)
+    indexer.index_repo_docs(root, "repo")
+    old = set(meta.get_chunks_for_file(path.name, "repo"))
+    digest = meta.get_file_hash(path.name, "repo")
+    path.write_text("# A\nchanged\n# C\nextra\n# D\nlast")
+
+    with monkeypatch.context() as patch:
+        if failure == "embed":
+            patch.setattr(embedder, "embed", MagicMock(side_effect=RuntimeError))
+        elif failure == "batch":
+            patch.setattr("devrag.stores.qdrant_store._UPSERT_BATCH_SIZE", 2)
+            upsert = store._client.upsert
+            def interrupt(**kwargs):
+                upsert(**kwargs)
+                raise RuntimeError("interrupted after first batch")
+            patch.setattr(store._client, "upsert", interrupt)
+        else:
+            write = MetadataDB.write_file
+            def interrupt(*args):
+                write(*args)
+                raise RuntimeError("before commit")
+            patch.setattr(MetadataDB, "write_file", staticmethod(interrupt))
+        assert indexer.index_repo_docs(root, "repo").files_failed == 1
+
+    assert set(meta.get_chunks_for_file(path.name, "repo")) == old
+    assert meta.get_file_hash(path.name, "repo") == digest
+    if failure == "embed":
+        assert store.count("documents") == 2
+        assert not meta.pending_keys("documents", "repo")
+    else:
+        assert meta.pending_keys("documents", "repo") == {path.name}
+    meta.close()
+    store._client.close()
+    from devrag.stores.qdrant_store import QdrantStore
+    store = QdrantStore(path=str(tmp_dir / "qdrant"))
+    meta = MetadataDB(str(tmp_dir / "meta.db"))
+    # Revert to the committed hash. Pending work must override the hash skip.
+    path.write_text(original)
+    DocIndexer(store, meta, embedder, sparse).index_repo_docs(root, "repo")
+    assert not meta.pending_keys("documents", "repo")
+    assert set(meta.get_chunks_for_file(path.name, "repo")) == old
+    assert store.count("documents") == 2
+    assert set(store.get_by_ids("documents", list(old)).documents) == {"first", "second"}
+    meta.close()
+    store._client.close()
