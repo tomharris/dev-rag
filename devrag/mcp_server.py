@@ -65,6 +65,8 @@ def _get_vector_store():
     global _vector_store
     if _vector_store is None:
         _vector_store = QdrantStore.from_config(_get_config())
+    else:
+        _vector_store.check_manifest()
     return _vector_store
 
 

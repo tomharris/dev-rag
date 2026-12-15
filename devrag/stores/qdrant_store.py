@@ -66,11 +66,36 @@ class QdrantStore:
             self._client = QdrantClient(path=path)
         else:
             self._client = QdrantClient(url=url or "http://localhost:6333")
+        self._bound_config = None
         self._embedding_dim = embedding_dim
         self._quantization_config = _build_quantization_config(quantization, quantization_always_ram)
 
     @classmethod
-    def from_config(cls, config: "DevragConfig") -> "QdrantStore":
+    def from_config(cls, config: "DevragConfig", *, rebuild=False) -> "QdrantStore":
+        from devrag.stores.manifest import bind
+
+        store = cls._connect(config)
+        try:
+            bind(store._client, config, rebuild=rebuild)
+        except Exception:
+            store._client.close()
+            raise
+        store._bound_config = config
+        return store
+
+    def check_manifest(self):
+        from devrag.stores.manifest import bind
+
+        if self._bound_config is not None:
+            bind(self._client, self._bound_config)
+
+    def finish_rebuild(self, config):
+        from devrag.stores.manifest import bind
+
+        bind(self._client, config, finish=True)
+
+    @classmethod
+    def _connect(cls, config: "DevragConfig") -> "QdrantStore":
         vs = config.vector_store
         if vs.qdrant_path:
             path = Path(vs.qdrant_path).expanduser()

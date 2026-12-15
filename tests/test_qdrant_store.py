@@ -135,7 +135,8 @@ def test_hybrid_query_uses_fusion(mock_qdrant_client):
     assert call.kwargs["query"] is not None  # FusionQuery
 
 
-def test_from_config_uses_path(tmp_dir):
+def test_from_config_uses_path(tmp_dir, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_dir))
     from devrag.config import DevragConfig
     config = DevragConfig()
     config.vector_store.qdrant_path = str(tmp_dir / "qdrant")
@@ -143,7 +144,8 @@ def test_from_config_uses_path(tmp_dir):
     assert store is not None
 
 
-def test_from_config_uses_url(mock_qdrant_client):
+def test_from_config_uses_url(mock_qdrant_client, tmp_dir, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_dir))
     from devrag.config import DevragConfig
     config = DevragConfig()
     config.vector_store.qdrant_url = "http://localhost:6333"

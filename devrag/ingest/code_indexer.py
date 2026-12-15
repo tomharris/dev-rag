@@ -1314,7 +1314,10 @@ class CodeIndexer:
                     stats.files_empty += 1
                     continue
                 source = file_path.read_bytes()
-                file_hash = hashlib.sha256(source).hexdigest()
+                cfg = self._config
+                chunker = (1, cfg.chunk_max_tokens, cfg.include_doc_comments, cfg.doc_comment_max_lines,
+                           cfg.index_file_headers, cfg.index_module_body, cfg.embed_context)
+                file_hash = hashlib.sha256(repr(chunker).encode() + source).hexdigest()
                 if incremental and str_path not in pending:
                     stored_hash = self._meta.get_file_hash(str_path, repo=repo_name)
                     if stored_hash == file_hash:
