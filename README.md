@@ -57,6 +57,7 @@ devrag status
   ```bash
   ollama pull nomic-embed-text
   ```
+  Or a `llama-server`, local or remote (see [Embedding with llama-server](#embedding-with-llama-server)).
 
 ### Models on a network that blocks Hugging Face
 
@@ -633,8 +634,9 @@ Slite and Slack `*_env` options. The GitHub `github_token_env` options are allow
 ```yaml
 embedding:
   model: nomic-embed-text        # Embedding model name
-  provider: ollama               # ollama or sentence-transformers
+  provider: ollama               # ollama or llama-server
   ollama_url: http://localhost:11434
+  llama_server_url: http://localhost:8080  # used when provider: llama-server
   batch_size: 64
   max_tokens: 8192                   # Truncation limit for embedding context
 
@@ -769,7 +771,22 @@ security find-certificate -a -p -c "<your proxy CA name>" \
   /Library/Keychains/System.keychain > ~/corp-ca.pem
 ```
 
-(or in Keychain Access → select the root CA → File → Export Items → `.pem`). The Ollama embedder talks to localhost and is unaffected.
+(or in Keychain Access → select the root CA → File → Export Items → `.pem`). The embedder is unaffected.
+
+### Embedding with llama-server
+
+```bash
+llama-server --embedding --pooling mean \
+  --hf-repo nomic-ai/nomic-embed-text-v1.5-GGUF --hf-file nomic-embed-text-v1.5.f16.gguf \
+  --alias nomic-embed-text --host 0.0.0.0 --port 8082 -c 8192 -np 4 -b 8192 -ub 8192
+```
+
+Set `embedding.provider: llama-server` and `embedding.llama_server_url`. `-c` is
+split across the `-np` slots; keep 2048 tokens per slot, the model's limit.
+
+Vectors from the two providers are not interchangeable, even for the same model,
+so DevRAG refuses an index built with the other one. After switching, run
+`devrag reindex --all` and re-sync external sources.
 
 ### File Exclusion
 

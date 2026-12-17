@@ -44,12 +44,8 @@ app.add_typer(hooks_app, name="hooks")
 
 
 def _make_embedder(config):
-    from devrag.ingest.embedder import OllamaEmbedder
-    return OllamaEmbedder(
-        model=config.embedding.model, ollama_url=config.embedding.ollama_url,
-        batch_size=config.embedding.batch_size, max_tokens=config.embedding.max_tokens,
-        use_task_prefixes=config.embedding.task_prefixes,
-    )
+    from devrag.ingest.embedder import build_embedder
+    return build_embedder(config)
 
 
 def _make_sparse_encoder(config):

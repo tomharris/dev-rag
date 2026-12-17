@@ -12,7 +12,7 @@ from fastmcp.server.middleware import Middleware
 from devrag.config import DevragConfig, load_config
 from devrag.ingest.refresh import RepositoryService, registered_checkout, remove_checkout
 from devrag.ingest.doc_indexer import DocIndexer
-from devrag.ingest.embedder import OllamaEmbedder
+from devrag.ingest.embedder import OllamaEmbedder, build_embedder
 from devrag.ingest.issue_indexer import IssueIndexer
 from devrag.ingest.jira_indexer import JiraIndexer
 from devrag.ingest.pr_indexer import PRIndexer
@@ -82,14 +82,7 @@ def _get_metadata_db() -> MetadataDB:
 def _get_embedder() -> OllamaEmbedder:
     global _embedder
     if _embedder is None:
-        config = _get_config()
-        _embedder = OllamaEmbedder(
-            model=config.embedding.model,
-            ollama_url=config.embedding.ollama_url,
-            batch_size=config.embedding.batch_size,
-            max_tokens=config.embedding.max_tokens,
-            use_task_prefixes=config.embedding.task_prefixes,
-        )
+        _embedder = build_embedder(_get_config())
     return _embedder
 
 
