@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import fastmcp
 from fastmcp import FastMCP
 from fastmcp.exceptions import AuthorizationError
 from fastmcp.server.dependencies import get_access_token
@@ -707,6 +709,7 @@ def configure_server(
     prefer_repo: str | None = None,
     auth_provider=None,
     middleware=(),
+    public_url: str = "",
 ) -> None:
     """Apply network-serving policy to the module-level `mcp` singleton.
 
@@ -738,6 +741,13 @@ def configure_server(
 
     if prefer_repo is not None:
         _default_prefer_repo = prefer_repo
+
+    # FastMCP 4 answers unknown Host headers with a 421. FastMCP 3 has no such setting.
+    public_host = urlsplit(public_url).hostname
+    if public_host and hasattr(fastmcp.settings, "http_allowed_hosts"):
+        fastmcp.settings.http_allowed_hosts = [
+            *(fastmcp.settings.http_allowed_hosts or []), public_host,
+        ]
 
 
 if __name__ == "__main__":

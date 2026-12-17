@@ -532,7 +532,9 @@ Two guards make this safe to expose:
   client that registers its own callback is refused at `/authorize`.
 
 `--public-url` must be the URL clients actually reach, not the bind address —
-it is baked into the OAuth metadata and the GitHub redirect. Bind `127.0.0.1`
+it is baked into the OAuth metadata and the GitHub redirect. Its hostname is also
+allowed through FastMCP's Host check, which otherwise answers proxied requests
+with `421 Misdirected Request`. Pass it with any `--auth` mode behind a proxy. Bind `127.0.0.1`
 and let Funnel terminate TLS in front of it.
 
 **The public port must be 443.** Funnel also permits 8443 and 10000, but
