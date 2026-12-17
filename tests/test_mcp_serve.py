@@ -10,13 +10,18 @@ import asyncio
 import importlib
 from unittest import mock
 
+import fastmcp
 import pytest
+import uvicorn
 from fastmcp.exceptions import AuthorizationError
+from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
 from devrag.cli import app
 
 runner = CliRunner()
+
+HAS_HOST_GUARD = hasattr(fastmcp.settings, "http_allowed_hosts")
 
 
 @pytest.fixture
@@ -158,3 +163,38 @@ def test_github_auth_rejects_a_plain_http_public_url(monkeypatch):
 def test_serve_rejects_an_unknown_auth_mode():
     result = runner.invoke(app, ["serve", "--transport", "http", "--auth", "basic"])
     assert result.exit_code == 2
+
+
+@pytest.fixture
+def status_for_host(server_module, monkeypatch):
+    """Run `devrag serve` up to the socket, then send requests to the app it built."""
+    if HAS_HOST_GUARD:
+        monkeypatch.setattr(fastmcp.settings, "http_allowed_hosts", ["other.example"])
+    monkeypatch.setenv("DEVRAG_MCP_TOKEN", "secret")
+    apps = []
+
+    async def serve(server, *args, **kwargs):
+        apps.append(server.config.app)
+
+    monkeypatch.setattr(uvicorn.Server, "serve", serve)
+    result = runner.invoke(app, [
+        "serve", "--transport", "http", "--auth", "token",
+        "--public-url", "https://box.tailnet.ts.net:443/",
+    ])
+    assert result.exit_code == 0, result.output
+
+    def status(host):
+        client = TestClient(apps[0], base_url="http://127.0.0.1:8766")
+        return client.get("/mcp", headers={"Host": host}).status_code
+
+    return status
+
+
+@pytest.mark.parametrize("host", ["box.tailnet.ts.net", "127.0.0.1:8766", "other.example"])
+def test_public_url_host_reaches_the_auth_check(status_for_host, host):
+    assert status_for_host(host) == 401
+
+
+@pytest.mark.skipif(not HAS_HOST_GUARD, reason="FastMCP 3 has no Host check")
+def test_public_url_leaves_other_hosts_rejected(status_for_host):
+    assert status_for_host("evil.example") == 421

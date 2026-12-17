@@ -44,12 +44,8 @@ app.add_typer(hooks_app, name="hooks")
 
 
 def _make_embedder(config):
-    from devrag.ingest.embedder import OllamaEmbedder
-    return OllamaEmbedder(
-        model=config.embedding.model, ollama_url=config.embedding.ollama_url,
-        batch_size=config.embedding.batch_size, max_tokens=config.embedding.max_tokens,
-        use_task_prefixes=config.embedding.task_prefixes,
-    )
+    from devrag.ingest.embedder import build_embedder
+    return build_embedder(config)
 
 
 def _make_sparse_encoder(config):
@@ -770,7 +766,7 @@ def serve(
     read_only: bool = typer.Option(False, "--read-only", help="Expose only search and status; hide the index/sync tools"),
     auth: str = typer.Option("token", "--auth", help="none | token (shared bearer secret, for a private tailnet) | github (OAuth, required for a public endpoint / Claude connectors)"),
     token_env: str = typer.Option("DEVRAG_MCP_TOKEN", "--token-env", help="Env var holding the bearer token for --auth token"),
-    public_url: str = typer.Option("", "--public-url", help="Externally visible base URL for --auth github, e.g. https://host.tailnet.ts.net. Must match what clients reach, not the bind address"),
+    public_url: str = typer.Option("", "--public-url", help="Externally visible base URL, required for --auth github, e.g. https://host.tailnet.ts.net. Must match what clients reach, not the bind address"),
     allow_user: list[str] = typer.Option([], "--allow-user", help="GitHub login permitted to use the server (repeatable). Required for --auth github"),
     prefer_repo: str = typer.Option("", "--prefer-repo", help="Repo to soft-boost when a client sends no --repo filter. Empty = no preference (the default over http, since the server's cwd is meaningless to a remote client)"),
 ):
@@ -832,7 +828,7 @@ def serve(
         typer.echo(f"Warning: --auth token but ${token_env} is empty; serving unauthenticated.", err=True)
 
     configure_server(read_only=read_only, auth_token=auth_token, prefer_repo=prefer_repo,
-                     auth_provider=auth_provider, middleware=middleware)
+                     auth_provider=auth_provider, middleware=middleware, public_url=public_url)
     typer.echo(f"DevRAG MCP on http://{host}:{port}{path} "
                f"({'read-only' if read_only else 'read-write'}, {label})", err=True)
     mcp.run(transport="http", host=host, port=port, path=path)

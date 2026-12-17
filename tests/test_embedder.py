@@ -1,8 +1,11 @@
+import json
+
 import httpx
 import pytest
 import respx
 
-from devrag.ingest.embedder import OllamaEmbedder
+from devrag.config import DevragConfig
+from devrag.ingest.embedder import OllamaEmbedder, build_embedder
 
 
 @respx.mock
@@ -182,3 +185,73 @@ def test_task_prefixes_off_or_unknown_model_sends_text_unchanged():
     OllamaEmbedder(model="nomic-embed-text", use_task_prefixes=False).embed_query("q")
     OllamaEmbedder(model="mxbai-embed-large").embed(["doc"])
     assert sent == [["q"], ["doc"]]
+
+
+LLAMA = "http://gpu:8082"
+
+
+def _fake_llama_server(n_ctx=2048):
+    """Stand-in for llama-server: one token per word plus CLS (101) and SEP (102)."""
+    sent = []
+
+    def tokens(text):
+        return [101, *range(1000, 1000 + len(text.split())), 102]
+
+    def embeddings(request):
+        inputs = json.loads(request.content)["input"]
+        sent.append(inputs)
+        if any(len(tokens(i) if isinstance(i, str) else i) > n_ctx for i in inputs):
+            return httpx.Response(400, json={"error": {"type": "exceed_context_size_error"}})
+        # Reverse order: callers must honour `index`.
+        data = [{"index": i, "embedding": [float(i), 1.0]} for i in range(len(inputs))]
+        return httpx.Response(200, json={"data": data[::-1]})
+
+    respx.post(f"{LLAMA}/v1/embeddings").mock(side_effect=embeddings)
+    respx.get(f"{LLAMA}/props").respond(
+        json={"default_generation_settings": {"n_ctx": n_ctx}})
+    respx.post(f"{LLAMA}/tokenize").mock(side_effect=lambda r: httpx.Response(
+        200, json={"tokens": tokens(json.loads(r.content)["content"])}))
+    return sent
+
+
+def _llama_embedder():
+    config = DevragConfig()
+    config.embedding.provider = "llama-server"
+    config.embedding.llama_server_url = LLAMA + "/"
+    return build_embedder(config)
+
+
+@respx.mock
+def test_llama_server_returns_embeddings_in_input_order():
+    sent = _fake_llama_server()
+    assert _llama_embedder().embed(["a", " ", "b"]) == [[0.0, 1.0], [0.0, 0.0], [1.0, 1.0]]
+    assert sent == [["search_document: a", "search_document: b"]]
+
+
+@respx.mock
+def test_llama_server_clips_only_inputs_over_the_context():
+    sent = _fake_llama_server(n_ctx=5)
+    assert len(_llama_embedder().embed(["short", "a b c d e f"])) == 2
+    assert sent[-1] == ["search_document: short", [101, 1000, 1001, 1002, 102]]
+
+
+@respx.mock
+def test_llama_server_error_is_raised():
+    respx.post(f"{LLAMA}/v1/embeddings").respond(503, json={"error": {"message": "Loading model"}})
+    with pytest.raises(httpx.HTTPStatusError, match="503"):
+        _llama_embedder().embed_query("q")
+
+
+@respx.mock
+def test_llama_server_rejects_response_missing_an_embedding():
+    respx.post(f"{LLAMA}/v1/embeddings").respond(
+        json={"data": [{"index": 0, "embedding": [0.1]}]})
+    with pytest.raises(ValueError, match="1 embeddings for 2 inputs"):
+        _llama_embedder().embed(["a", "b"])
+
+
+def test_unknown_embedding_provider_is_rejected():
+    config = DevragConfig()
+    config.embedding.provider = "llama"
+    with pytest.raises(ValueError, match="Unknown embedding.provider 'llama'"):
+        build_embedder(config)

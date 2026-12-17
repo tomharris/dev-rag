@@ -12,8 +12,9 @@ logger = logging.getLogger(__name__)
 @dataclass
 class EmbeddingConfig:
     model: str = "nomic-embed-text"
-    provider: str = "ollama"
+    provider: str = "ollama"  # or "llama-server"; switching requires re-embedding the index
     ollama_url: str = "http://localhost:11434"
+    llama_server_url: str = "http://localhost:8080"
     batch_size: int = 64
     max_tokens: int = 8192
     # Prefix documents/queries the way the model was trained (nomic-embed-text:
