@@ -180,6 +180,12 @@ attempts. A missing registered checkout counts as skipped, including during
 `reindex --name` and MCP `index_repo`. Refresh continues to later repos. The CLI exits with status 1
 after partial or failed runs. Fix the error and rerun `devrag index refresh`.
 
+`devrag status` also breaks down each synced source: PRs and issues per GitHub
+repo (with registered code repos that have never been synced), Jira per
+instance, Slack per channel (including allowlisted channels not yet synced) and
+sessions per Claude project directory (indexed vs. on-disk session files). Each
+line shows the item and chunk counts and the time the sync cursor has reached.
+
 `devrag hooks install` keeps the index current. Hook output goes to
 `~/.local/share/devrag/refresh-hook.log`. Existing shell hooks keep working;
 repos using `core.hooksPath` outside `.git` (husky) are skipped. Hooks need a

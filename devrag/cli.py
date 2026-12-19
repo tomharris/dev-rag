@@ -617,6 +617,7 @@ def status():
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB
     from devrag.retrieve.freshness import describe_index
+    from devrag.status_report import source_breakdown_lines
     config = load_config(project_dir=Path.cwd())
     store = QdrantStore.from_config(config)
     db_dir = Path("~/.local/share/devrag").expanduser()
@@ -636,17 +637,10 @@ def status():
                          f"{describe_index(states[repo_name])}")
     lines += [
         f"Code chunks: {store.count('code_chunks')}",
-        f"PR diff chunks: {store.count('pr_diffs')}",
-        f"PR discussion chunks: {store.count('pr_discussions')}",
-        f"Issue description chunks: {store.count('issue_descriptions')}",
-        f"Issue discussion chunks: {store.count('issue_discussions')}",
-        f"Jira description chunks: {store.count('jira_descriptions')}",
-        f"Jira discussion chunks: {store.count('jira_discussions')}",
-        f"Slite page chunks: {store.count('slite_pages')}",
-        f"Slack message chunks: {store.count('slack_messages')}",
         f"Document chunks: {store.count('documents')}",
-        f"Session log chunks: {store.count('session_logs')}",
+        f"Slite page chunks: {store.count('slite_pages')}",
     ]
+    lines += source_breakdown_lines(meta, store, config, [name for name, _ in repos])
     stats = meta.get_query_stats()
     if stats["total_queries"] > 0:
         lines.append("")
