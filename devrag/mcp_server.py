@@ -568,6 +568,7 @@ def sync_sessions(since_days: int = 0) -> str:
         logs_dir=logs_dir,
         chunk_max_tokens=config.sessions.chunk_max_tokens,
         backfill_days=config.sessions.backfill_days,
+        exclude_patterns=config.sessions.exclude_patterns,
     )
     stats = indexer.sync(since_days=since_days if since_days > 0 else None)
     return format_session_sync_stats(stats)

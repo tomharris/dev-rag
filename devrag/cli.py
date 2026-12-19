@@ -605,7 +605,8 @@ def index_sessions(
         dir_path = Path((logs_dir or config.sessions.logs_dir)).expanduser()
         indexer = SessionsIndexer(store, meta, embedder, sparse_encoder, dir_path,
                                   chunk_max_tokens=config.sessions.chunk_max_tokens,
-                                  backfill_days=config.sessions.backfill_days)
+                                  backfill_days=config.sessions.backfill_days,
+                                  exclude_patterns=config.sessions.exclude_patterns)
         stats = indexer.sync(since_days=days)
         typer.echo(format_session_sync_stats(stats))
 

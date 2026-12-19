@@ -186,6 +186,9 @@ class SessionsConfig:
     logs_dir: str = "~/.claude/projects"
     backfill_days: int = 60
     chunk_max_tokens: int = 512
+    # fnmatch patterns on project dir names (encoded cwds). "-tmp-*" is scripted
+    # smoke tests run from scratchpads.
+    exclude_patterns: list[str] = field(default_factory=lambda: ["-tmp-*"])
 
 
 @dataclass

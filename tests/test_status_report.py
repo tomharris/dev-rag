@@ -119,6 +119,39 @@ def test_sessions_count_indexed_files_per_project(tmp_dir, vector_store):
     ]
 
 
+def test_sessions_group_worktree_projects(tmp_dir, vector_store):
+    meta = _meta(tmp_dir)
+    for rel in ("-home-u-repo/s1.jsonl",
+                "-home-u-repo--claude-worktrees-fix-a/s2.jsonl",
+                "-home-u-repo--claude-worktrees-fix-b/s3.jsonl",
+                "-home-u--local-share-agent-worktrees-20261121-ticket-1/s4.jsonl",
+                "-home-u--local-share-agent-worktrees-20261122-ticket-2-pr/s5.jsonl"):
+        (tmp_dir / "logs" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_dir / "logs" / rel).write_text("{}")
+    meta.set_session_chunk_sources_batch([("a", "default", "s2"), ("b", "default", "s5")])
+
+    lines = _report(meta, vector_store, _config(tmp_dir)).splitlines()
+
+    sessions = next(i for i, line in enumerate(lines) if line.startswith("Sessions:"))
+    assert lines[sessions + 1:] == [
+        "  -home-u-repo: 1 of 3 sessions indexed, 2 worktrees",
+        "  -home-u--local-share-agent-worktrees: 1 of 2 sessions indexed, 2 worktrees",
+    ]
+
+
+def test_sessions_omit_excluded_projects(tmp_dir, vector_store):
+    meta = _meta(tmp_dir)
+    for rel in ("-home-u-repo/s1.jsonl", "-tmp-claude-1000-s-1-scratchpad/s2.jsonl"):
+        (tmp_dir / "logs" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_dir / "logs" / rel).write_text("{}")
+    meta.set_session_chunk_sources_batch([("a", "default", "s1")])
+
+    lines = _report(meta, vector_store, _config(tmp_dir)).splitlines()
+
+    assert lines[-1:] == ["  -home-u-repo: 1 of 1 sessions indexed"]
+    assert lines[-2].startswith("Sessions: 1 session,")
+
+
 def test_sessions_roll_up_projects_past_the_cap(tmp_dir, vector_store, monkeypatch):
     monkeypatch.setattr("devrag.status_report.MAX_SESSION_PROJECTS", 1)
     meta = _meta(tmp_dir)

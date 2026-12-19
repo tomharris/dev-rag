@@ -110,3 +110,4 @@ class SessionSyncStats:
     files_skipped: int = 0
     sessions_indexed: int = 0
     chunks_created: int = 0
+    sessions_removed: int = 0

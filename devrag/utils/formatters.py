@@ -408,6 +408,8 @@ def format_session_sync_stats(stats: SessionSyncStats) -> str:
     ]
     if stats.files_skipped:
         parts.append(f"Skipped {stats.files_skipped} empty files")
+    if stats.sessions_removed:
+        parts.append(f"Removed {stats.sessions_removed} excluded sessions")
     return ". ".join(parts) + "."
 
 
