@@ -1,6 +1,7 @@
 """Per-source breakdown for ``devrag status`` and the MCP ``status()`` tool."""
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,6 +10,12 @@ from devrag.utils.github import bare_repo_name
 
 # Worktree-per-ticket workflows create a project dir per session.
 MAX_SESSION_PROJECTS = 10
+
+# Project dirs are cwd paths with "/" and "." encoded as "-". A Claude Code
+# worktree (<repo>/.claude/worktrees/<name>) groups under its repo; any other
+# .../worktrees/<name> groups under the worktrees dir.
+_CLAUDE_WORKTREE = re.compile(r"^(.+?)--claude-worktrees-.+$")
+_WORKTREE = re.compile(r"^(.+?-worktrees)-.+$")
 
 
 def source_breakdown_lines(meta, store, config, repos: list[str]) -> list[str]:
@@ -91,17 +98,23 @@ def _channel_name(store, channel_id: str) -> str:
 
 
 def _session_lines(meta, config, total):
-    from devrag.ingest.session_indexer import CURSOR_KEY
+    from devrag.ingest.session_indexer import CURSOR_KEY, is_excluded_project, session_project
     indexed = set(meta.get_source_breakdown("session"))
     cursor = meta.get_sync_cursors("session").get(CURSOR_KEY)
     logs_dir = Path(config.sessions.logs_dir).expanduser()
     on_disk: Counter[str] = Counter()
     found: Counter[str] = Counter()
+    worktrees: dict[str, set[str]] = {}
     if logs_dir.is_dir():
         for path in logs_dir.rglob("*.jsonl"):
-            project = path.relative_to(logs_dir).parts[0] if path.parent != logs_dir else "."
+            dirname = session_project(path, logs_dir)
+            if is_excluded_project(dirname, config.sessions.exclude_patterns):
+                continue
+            project = _session_project(dirname)
             on_disk[project] += 1
             found[project] += path.stem in indexed
+            if project != dirname:
+                worktrees.setdefault(project, set()).add(dirname)
     if not indexed and not total:
         head = "Sessions: not synced"
     else:
@@ -112,7 +125,10 @@ def _session_lines(meta, config, total):
         lines.append(f"  {logs_dir}: not found")
     ranked = sorted(on_disk.items(), key=lambda kv: (-kv[1], kv[0]))
     for project, count in ranked[:MAX_SESSION_PROJECTS]:
-        lines.append(f"  {project}: {found[project]} of {count} sessions indexed")
+        line = f"  {project}: {found[project]} of {count} sessions indexed"
+        if n := len(worktrees.get(project, ())):
+            line += f", {n} {_plural(n, 'worktree')}"
+        lines.append(line)
     rest = ranked[MAX_SESSION_PROJECTS:]
     if rest:
         rest_found = sum(found[p] for p, _ in rest)
@@ -120,6 +136,14 @@ def _session_lines(meta, config, total):
         lines.append(f"  ... {len(rest)} more {_plural(len(rest), 'project')}: "
                      f"{rest_found} of {rest_total} sessions indexed")
     return lines
+
+
+def _session_project(dirname: str) -> str:
+    if m := _CLAUDE_WORKTREE.match(dirname):
+        return m.group(1)
+    if m := _WORKTREE.match(dirname):
+        return m.group(1)
+    return dirname
 
 
 def _synced(cursor: str | None) -> str:

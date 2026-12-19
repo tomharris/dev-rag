@@ -183,7 +183,9 @@ after partial or failed runs. Fix the error and rerun `devrag index refresh`.
 `devrag status` also breaks down each synced source: PRs and issues per GitHub
 repo (with registered code repos that have never been synced), Jira per
 instance, Slack per channel (including allowlisted channels not yet synced) and
-sessions per Claude project directory (indexed vs. on-disk session files). Each
+sessions per Claude project directory (indexed vs. on-disk session files, with
+worktree directories grouped under their project and `sessions.exclude_patterns`
+left out). Each
 line shows the item and chunk counts and the time the sync cursor has reached.
 
 `devrag hooks install` keeps the index current. Hook output goes to
@@ -723,6 +725,7 @@ sessions:
   logs_dir: ~/.claude/projects    # Claude Code JSONL log directory
   backfill_days: 60
   chunk_max_tokens: 512
+  exclude_patterns: ["-tmp-*"]    # Project dirs to skip (fnmatch); "-tmp-*" is scratchpad smoke tests
 
 documents:
   glob_patterns: ["**/*.md", "**/*.mdx", "**/*.txt", "**/*.rst", "**/*.html", "**/*.adoc"]

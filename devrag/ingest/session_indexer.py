@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import logging
 import re
 from datetime import datetime, timezone
+from collections.abc import Sequence
 from pathlib import Path
 
 from devrag.ingest.doc_indexer import CHARS_PER_TOKEN
@@ -22,6 +24,16 @@ _LOCAL_CMD_RE = re.compile(r"<local-command-[^>]+>.*?</local-command-[^>]+>", re
 
 def _make_chunk_id(session_id: str, turn_idx: int) -> str:
     return hashlib.sha256(f"session:{session_id}:{turn_idx}".encode()).hexdigest()[:16]
+
+
+def session_project(path: Path, logs_dir: Path) -> str:
+    """The Claude project dir (encoded cwd) a session log lives under."""
+    parts = path.relative_to(logs_dir).parts
+    return parts[0] if len(parts) > 1 else "."
+
+
+def is_excluded_project(project: str, patterns: Sequence[str]) -> bool:
+    return any(fnmatch.fnmatchcase(project, p) for p in patterns)
 
 
 def _strip_noise(text: str) -> str:
@@ -168,20 +180,48 @@ class SessionsIndexer:
         logs_dir: Path,
         chunk_max_tokens: int = 512,
         backfill_days: int = 60,
+        exclude_patterns: Sequence[str] = (),
     ) -> None:
         self.writer = ReplacementWriter(vector_store, metadata_db, embedder, sparse_encoder)
         self.metadata_db = metadata_db
         self.logs_dir = logs_dir
         self.chunk_max_tokens = chunk_max_tokens
         self.backfill_days = backfill_days
+        self.exclude_patterns = tuple(exclude_patterns)
 
-    def _discover_files(self, cutoff_mtime: float) -> list[Path]:
+    def _discover_files(self, cutoff_mtime: float) -> tuple[list[Path], list[Path]]:
+        """(files to index, every file under an excluded project)."""
         if not self.logs_dir.exists():
-            return []
-        return [
-            p for p in self.logs_dir.rglob("*.jsonl")
-            if p.is_file() and p.stat().st_mtime >= cutoff_mtime
-        ]
+            return [], []
+        included: list[Path] = []
+        excluded: list[Path] = []
+        for p in self.logs_dir.rglob("*.jsonl"):
+            if not p.is_file():
+                continue
+            if is_excluded_project(session_project(p, self.logs_dir), self.exclude_patterns):
+                excluded.append(p)
+            elif p.stat().st_mtime >= cutoff_mtime:
+                included.append(p)
+        return included, excluded
+
+    def _remove_excluded(self, paths: list[Path]) -> int:
+        """Drop chunks of excluded sessions indexed before they were excluded."""
+        indexed = set(self.metadata_db.get_source_breakdown("session"))
+        removed = 0
+        for session_id in sorted({p.stem for p in paths} & indexed):
+            def commit(conn, session_id=session_id):
+                conn.execute("DELETE FROM session_chunk_sources WHERE cursor_key=? AND session_id=?",
+                             (CURSOR_KEY, session_id))
+                conn.execute("DELETE FROM session_mtimes WHERE session_id=?", (session_id,))
+
+            self.writer.replace(
+                Source("session", CURSOR_KEY, session_id), {COLLECTION: []},
+                inventory=lambda session_id=session_id: {COLLECTION: self.metadata_db.get_chunks_for_session(
+                    CURSOR_KEY, session_id)},
+                commit=commit,
+            )
+            removed += 1
+        return removed
 
     def sync(self, since_days: int | None = None) -> SessionSyncStats:
         stats = SessionSyncStats()
@@ -195,7 +235,8 @@ class SessionsIndexer:
             cutoff = now_ts - self.backfill_days * 86400
 
         latest_mtime = cutoff
-        files = self._discover_files(cutoff)
+        files, excluded = self._discover_files(cutoff)
+        stats.sessions_removed = self._remove_excluded(excluded)
         if cursor and since_days is None:
             ties = self.metadata_db.sessions_at(cutoff)
             files = [p for p in files if p.stem not in ties or p.stat().st_mtime > cutoff]

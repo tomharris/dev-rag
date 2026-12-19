@@ -230,3 +230,44 @@ def test_sessions_indexer_incremental_skip(tmp_dir, sparse_encoder):
     stats2 = indexer.sync()  # incremental from cursor
     assert stats2.files_scanned == 0
     assert stats2.files_indexed == 0
+
+
+def _session_env(tmp_dir):
+    from devrag.stores.qdrant_store import QdrantStore
+    from devrag.stores.metadata_db import MetadataDB
+
+    for project, session in (("-proj", "keep"), ("-tmp-claude-1000-s-1-scratchpad", "smoke")):
+        path = tmp_dir / "projects" / project / f"{session}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_jsonl(path, [_user("q1", session=session), _assistant_text_turn("a1", session=session)])
+    store = QdrantStore(path=str(tmp_dir / "qdrant"), embedding_dim=768)
+    meta = MetadataDB(str(tmp_dir / "meta.db"))
+    embedder = MagicMock()
+    embedder.embed = MagicMock(side_effect=lambda texts: [[0.1] * 768 for _ in texts])
+    return store, meta, embedder
+
+
+def test_sessions_indexer_skips_excluded_projects(tmp_dir, sparse_encoder):
+    store, meta, embedder = _session_env(tmp_dir)
+    indexer = SessionsIndexer(store, meta, embedder, sparse_encoder, tmp_dir / "projects",
+                              exclude_patterns=["-tmp-*"])
+
+    stats = indexer.sync(since_days=30)
+
+    assert stats.files_scanned == 1
+    assert set(meta.get_source_breakdown("session")) == {"keep"}
+    assert store.count("session_logs") == 1
+
+
+def test_sessions_indexer_removes_already_indexed_excluded_sessions(tmp_dir, sparse_encoder):
+    store, meta, embedder = _session_env(tmp_dir)
+    SessionsIndexer(store, meta, embedder, sparse_encoder, tmp_dir / "projects").sync(since_days=30)
+    assert store.count("session_logs") == 2
+
+    stats = SessionsIndexer(store, meta, embedder, sparse_encoder, tmp_dir / "projects",
+                            exclude_patterns=["-tmp-*"]).sync()
+
+    assert stats.sessions_removed == 1
+    assert set(meta.get_source_breakdown("session")) == {"keep"}
+    assert meta.get_chunks_for_session("default", "smoke") == []
+    assert store.count("session_logs") == 1
