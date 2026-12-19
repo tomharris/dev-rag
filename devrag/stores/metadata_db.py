@@ -8,6 +8,15 @@ from filelock import FileLock
 from dataclasses import dataclass
 from pathlib import Path
 
+# source -> (chunk table, key column, item column, cursor table, cursor key column)
+_SOURCE_TABLES = {
+    "pr": ("pr_chunk_sources", "repo", "pr_number", "pr_sync_cursors", "repo"),
+    "issue": ("issue_chunk_sources", "repo", "issue_number", "issue_sync_cursors", "repo"),
+    "jira": ("jira_chunk_sources", "instance_url", "ticket_key", "jira_sync_cursors", "cursor_key"),
+    "slack": ("slack_chunk_sources", "channel_id", None, "slack_sync_cursors", "channel_id"),
+    "session": ("session_chunk_sources", "session_id", None, "session_sync_cursors", "cursor_key"),
+}
+
 
 @dataclass
 class RepoState:
@@ -695,6 +704,18 @@ class MetadataDB:
             chunk_ids,
         )
         self._conn.commit()
+
+    def get_source_breakdown(self, source: str) -> dict[str, tuple[int, int]]:
+        """Per sync key of *source*: ``(items, chunks)`` from its chunk mappings."""
+        table, key, item = _SOURCE_TABLES[source][:3]
+        items = f"COUNT(DISTINCT {item})" if item else "0"
+        rows = self._conn.execute(
+            f"SELECT {key}, {items}, COUNT(*) FROM {table} GROUP BY {key}")
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    def get_sync_cursors(self, source: str) -> dict[str, str]:
+        table, key = _SOURCE_TABLES[source][3:]
+        return dict(self._conn.execute(f"SELECT {key}, last_synced FROM {table}"))
 
     def sessions_at(self, mtime: float) -> set[str]:
         return {row[0] for row in self._conn.execute(

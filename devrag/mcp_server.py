@@ -31,6 +31,7 @@ from devrag.retrieve.reranker import FusedReranker, Reranker, build_reranker
 from devrag.retrieve.repo_map import build_repo_map
 from devrag.retrieve.symbols import find_symbol as _find_symbol
 from devrag.stores.qdrant_store import QdrantStore
+from devrag.status_report import source_breakdown_lines
 from devrag.stores.metadata_db import MetadataDB
 from devrag.utils.git import infer_repo
 from devrag.utils.http import resolve_verify
@@ -574,20 +575,9 @@ def sync_sessions(since_days: int = 0) -> str:
 
 @mcp.tool
 def status() -> str:
-    """Show indexing status: files, code chunks, PRs, issues, and documents."""
+    """Show indexing status: repos, code, docs, and each synced source (PRs, issues, Jira, Slack, sessions)."""
     store = _get_vector_store()
     meta = _get_metadata_db()
-    chunk_count = store.count("code_chunks")
-    pr_diff_count = store.count("pr_diffs")
-    pr_disc_count = store.count("pr_discussions")
-    issue_desc_count = store.count("issue_descriptions")
-    issue_disc_count = store.count("issue_discussions")
-    jira_desc_count = store.count("jira_descriptions")
-    jira_disc_count = store.count("jira_discussions")
-    slite_count = store.count("slite_pages")
-    slack_count = store.count("slack_messages")
-    doc_count = store.count("documents")
-    session_count = store.count("session_logs")
     indexed_files = meta.get_all_indexed_files()
     repos = meta.get_all_repos()
     lines = [
@@ -601,18 +591,11 @@ def status() -> str:
             lines.append(f"  {repo_name}: {len(repo_files)} files ({repo_path}) "
                          f"{describe_index(states[repo_name])}")
     lines += [
-        f"Code chunks: {chunk_count}",
-        f"PR diff chunks: {pr_diff_count}",
-        f"PR discussion chunks: {pr_disc_count}",
-        f"Issue description chunks: {issue_desc_count}",
-        f"Issue discussion chunks: {issue_disc_count}",
-        f"Jira description chunks: {jira_desc_count}",
-        f"Jira discussion chunks: {jira_disc_count}",
-        f"Slite page chunks: {slite_count}",
-        f"Slack message chunks: {slack_count}",
-        f"Document chunks: {doc_count}",
-        f"Session log chunks: {session_count}",
+        f"Code chunks: {store.count('code_chunks')}",
+        f"Document chunks: {store.count('documents')}",
+        f"Slite page chunks: {store.count('slite_pages')}",
     ]
+    lines += source_breakdown_lines(meta, store, _get_config(), [name for name, _ in repos])
     stats = meta.get_query_stats()
     if stats["total_queries"] > 0:
         lines.append(f"Queries logged: {stats['total_queries']}")
