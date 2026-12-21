@@ -5,7 +5,7 @@ description: Use when the user asks ANY question about the codebase or asks to e
 
 # RAG-First Codebase Search
 
-Before using Grep, Glob, Explore agents, Bash `grep`/`rg`/`find`/`git grep`, or other codebase exploration tools, ALWAYS search DevRAG first. The RAG index has semantic understanding of code structure, PR history, and documentation that keyword search misses.
+Search DevRAG before using Grep, Glob, Explore agents, Bash `grep`/`rg`/`find`/`git grep`, or other codebase exploration tools: the index has semantic understanding of code structure, PR history, and documentation that keyword search misses.
 
 ## Process
 
