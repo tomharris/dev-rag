@@ -188,7 +188,13 @@ worktree directories grouped under their project and `sessions.exclude_patterns`
 left out). Each
 line shows the item and chunk counts and the time the sync cursor has reached.
 
-`devrag hooks install` keeps the index current. Hook output goes to
+`devrag index refresh` also syncs PRs and issues for each GitHub repo already
+synced with `devrag index prs` or `devrag index issues`; run those once to add a
+repo. PRs and issues are tracked separately. Without a GitHub token they are
+skipped with a warning; a failed sync doesn't stop the others, but exits with
+status 1.
+
+`devrag hooks install` keeps code and docs current. Hook output goes to
 `~/.local/share/devrag/refresh-hook.log`. Existing shell hooks keep working;
 repos using `core.hooksPath` outside `.git` (husky) are skipped. Hooks need a
 Qdrant server: embedded Qdrant (`qdrant_path`) allows one process at a time.
@@ -203,9 +209,10 @@ devrag index repo . --full                 # Force full re-index
 devrag index repo . --name my-repo         # Name for multi-repo support
 devrag index repo . --no-docs              # Code only, skip the repo's docs
 devrag index remove-repo my-repo           # Remove a repo from the index (code + docs)
-devrag index refresh                       # Re-index ALL registered repos (incremental; code + docs)
-devrag index refresh --full                # Full rebuild of every registered repo (external sources untouched)
-devrag index refresh --path .              # Refresh only the registered repo containing this path
+devrag index refresh                       # Re-index ALL registered repos (incremental; code + docs), then sync known GitHub PRs/issues
+devrag index refresh --full                # Full rebuild of code + docs (PRs/issues stay incremental)
+devrag index refresh --path .              # Refresh only the registered repo containing this path (no GitHub sync)
+devrag index refresh --no-github           # Code + docs only
 
 # Refresh a repo in the background after each commit, merge and rebase
 devrag hooks install                       # Current repo (--all for every registered repo)

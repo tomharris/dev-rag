@@ -266,16 +266,19 @@ def remove_repo(
 @index_app.command("refresh")
 def index_refresh(
     full: bool = typer.Option(False, "--full", help="Full re-embed of every registered repo (skip incremental)"),
-    path: str = typer.Option("", "--path", help="Refresh only the registered repo containing this path"),
+    path: str = typer.Option("", "--path", help="Refresh only the registered repo containing this path (code and docs only)"),
+    no_github: bool = typer.Option(False, "--no-github", help="Skip the GitHub PR and issue sync"),
 ):
-    """Refresh all registered repos in place (incremental by default).
+    """Refresh registered repos and synced GitHub PRs and issues (incremental by default).
 
-    Walks the code_repos registry and re-indexes each repo's code and docs
-    without resetting external sync cursors. Missing repo directories are
-    skipped with a warning rather than aborting the sweep. Use --full to force
-    a clean per-repo rebuild (remove + non-incremental re-index). With --path,
-    does nothing if a refresh of that repo is already waiting to start.
+    Walks the code_repos registry and re-indexes each repo's code and docs,
+    then syncs PRs and issues for every GitHub repo already synced with
+    'index prs' or 'index issues'. Missing repo directories are skipped with a
+    warning rather than aborting the sweep. Use --full to force a clean
+    per-repo rebuild of code and docs; PRs and issues stay incremental. With
+    --path, does nothing if a refresh of that repo is already waiting to start.
     """
+    from devrag.ingest.refresh import has_github_sources
     from devrag.stores.metadata_db import MetadataDB
     from devrag.utils.git import infer_repo
     from devrag.utils.locks import queued_repo_lock
@@ -287,10 +290,12 @@ def index_refresh(
     if not path:
         with writer_lock():
             repos = meta.get_all_repos()
+            github = not no_github and has_github_sources(meta)
             if not repos:
                 typer.echo("No code repos registered. Run 'devrag index repo .' to index code.")
-                return
-            _refresh_repos(repos, meta, full)
+                if not github:
+                    return
+            _refresh_repos(repos, meta, full, github=github)
         return
     repos = meta.get_all_repos()
     name = infer_repo(Path(path), repos)
@@ -306,7 +311,7 @@ def index_refresh(
             _refresh_repos([(name, dict(repos)[name])], meta, full, queued=True)
 
 
-def _refresh_repos(repos, meta, full, *, queued=False, store=None, reset=False):
+def _refresh_repos(repos, meta, full, *, queued=False, store=None, reset=False, github=False):
     from devrag.config import load_config
     from devrag.stores.qdrant_store import QdrantStore
 
@@ -317,7 +322,12 @@ def _refresh_repos(repos, meta, full, *, queued=False, store=None, reset=False):
     service = RepositoryService(store, meta, embedder, sparse, config)
     summary = service.run(repos, typer.echo, full=full, clear=not reset, queued=queued)
     typer.echo(summary.footer())
-    if summary.partial or summary.aborted:
+    failed = summary.partial or summary.aborted
+    if github:
+        synced = service.sync_github(typer.echo)
+        typer.echo(synced.footer())
+        failed = failed or synced.failed
+    if failed:
         raise typer.Exit(1)
 
 

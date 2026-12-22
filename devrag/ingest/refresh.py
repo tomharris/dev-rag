@@ -2,7 +2,8 @@
 
 Walks the registered-repo list and re-indexes each repo in place — code and,
 optionally, docs — *without* the destructive full reset that ``reindex --all``
-performs. External sync cursors (PRs/issues/Jira/Slite/Slack) are never touched.
+performs. ``sync_github`` then runs an incremental PR and issue sync for every
+GitHub repo synced before. Jira, Slite and Slack are never touched.
 
 The iteration is dependency-injected so it can be unit-tested without a real
 embedder, vector store, or metadata DB. The CLI command and MCP tool are thin
@@ -10,6 +11,7 @@ wrappers that build the real dependencies and pass them in.
 """
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +41,25 @@ class RefreshSummary:
             text += f", failed {self.aborted}"
         if self.skipped:
             text += f", skipped {self.skipped} (missing directories)"
+        return text + "."
+
+
+@dataclass
+class GitHubSyncSummary:
+    """Outcome of the PR and issue syncs in a refresh."""
+
+    synced: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+    def footer(self) -> str:
+        if not (self.synced or self.failed or self.skipped):
+            return ""
+        text = f"Ran {self.synced} GitHub sync(s)"
+        if self.failed:
+            text += f", failed {self.failed}"
+        if self.skipped:
+            text += f", skipped {self.skipped} (no token)"
         return text + "."
 
 
@@ -150,6 +171,62 @@ def refresh_checkouts(repos, meta, code, docs, *, log, lock=None, full=False,
     )
 
 
+def has_github_sources(meta) -> bool:
+    return bool(meta.get_sync_cursors("pr") or meta.get_sync_cursors("issue"))
+
+
+def sync_github(store, meta, embedder, sparse, config, log) -> GitHubSyncSummary:
+    """Incrementally sync PRs and issues for each GitHub repo that has a cursor.
+
+    A cursor exists once ``index prs`` / ``index issues`` has succeeded, so repos
+    that were never synced are not pulled in. One failed sync doesn't stop the rest.
+    """
+    from devrag.ingest.issue_indexer import IssueIndexer
+    from devrag.ingest.pr_indexer import PRIndexer
+    from devrag.utils.formatters import format_issue_sync_stats, format_pr_sync_stats
+    from devrag.utils.github import GitHubClient
+    from devrag.utils.http import resolve_verify
+
+    def pr_indexer(client):
+        return PRIndexer(store, meta, embedder, sparse, client,
+                         chunk_max_tokens=config.prs.chunk_max_tokens)
+
+    def issue_indexer(client):
+        return IssueIndexer(store, meta, embedder, sparse, client,
+                            chunk_max_tokens=config.issues.chunk_max_tokens,
+                            include_labels=config.issues.include_labels,
+                            exclude_labels=config.issues.exclude_labels)
+
+    summary = GitHubSyncSummary()
+    for source, label, token_env, build, render in (
+        ("pr", "PRs", config.prs.github_token_env, pr_indexer, format_pr_sync_stats),
+        ("issue", "issues", config.issues.github_token_env, issue_indexer, format_issue_sync_stats),
+    ):
+        repos = sorted(meta.get_sync_cursors(source))
+        if not repos:
+            continue
+        token = os.environ.get(token_env)
+        if not token:
+            summary.skipped += len(repos)
+            log(f"⚠ skipping GitHub {label}: {token_env} environment variable not set.")
+            continue
+        client = GitHubClient(token=token, verify=resolve_verify(config.network.ca_bundle))
+        try:
+            indexer = build(client)
+            for repo in repos:
+                log(f"Syncing {label} for {repo}...")
+                try:
+                    log(render(indexer.sync(repo)))
+                except Exception as exc:
+                    summary.failed += 1
+                    log(f"Failed to sync {label} for {repo}: {exc}")
+                else:
+                    summary.synced += 1
+        finally:
+            client.close()
+    return summary
+
+
 def clear_checkout(store, meta, name, *, keep_registry=False):
     ids = meta.repo_chunk_ids(name)
     if ids:
@@ -187,6 +264,9 @@ class RepositoryService:
 
         self.store = store
         self.meta = meta
+        self.embedder = embedder
+        self.sparse = sparse
+        self.config = config
         self.code = CodeIndexer(store, meta, embedder, sparse, config.code)
         self.docs = DocIndexer(store, meta, embedder, sparse, config) if config.code.index_docs else None
         self.exclude = config.code.exclude_patterns
@@ -199,3 +279,6 @@ class RepositoryService:
             lock=None if queued else repo_lock, full=full,
             clear_store=self.store if clear else None, exclude_patterns=self.exclude,
         )
+
+    def sync_github(self, log):
+        return sync_github(self.store, self.meta, self.embedder, self.sparse, self.config, log)
