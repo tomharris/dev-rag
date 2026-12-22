@@ -12,7 +12,7 @@ from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
 
 from devrag.config import DevragConfig, load_config
-from devrag.ingest.refresh import RepositoryService, registered_checkout, remove_checkout
+from devrag.ingest.refresh import RepositoryService, has_github_sources, registered_checkout, remove_checkout
 from devrag.ingest.doc_indexer import DocIndexer
 from devrag.ingest.embedder import OllamaEmbedder, build_embedder
 from devrag.ingest.issue_indexer import IssueIndexer
@@ -326,22 +326,28 @@ def index_docs(path: str, glob: str = "**/*.md") -> str:
 
 @mcp.tool
 @serialized_write
-def refresh(full: bool = False) -> str:
-    """Refresh all registered code repos in place (incremental by default).
+def refresh(full: bool = False, github: bool = True) -> str:
+    """Refresh registered repos and synced GitHub PRs and issues (incremental by default).
 
     Walks the code_repos registry and re-indexes each repo's code and docs,
-    skipping unchanged files. Unlike a full reset, external sync cursors
-    (PRs/issues/Jira/Slite/Slack) are never touched. Missing repo directories
-    are skipped with a warning rather than aborting the sweep.
+    skipping unchanged files, then syncs PRs and issues for every GitHub repo
+    already synced with sync_prs or sync_issues. Jira, Slite and Slack are not
+    synced. Missing repo directories are skipped with a warning rather than
+    aborting the sweep.
 
     Args:
         full: Force a clean per-repo rebuild (remove each repo's chunks, then
             re-index non-incrementally) instead of an incremental refresh.
+            PRs and issues stay incremental.
+        github: Also sync PRs and issues (default True; needs GITHUB_TOKEN).
     """
-    repos = _get_metadata_db().get_all_repos()
-    if not repos:
-        return "No code repos registered. Run index_repo to index code."
-    return _refresh_registered(repos, full)
+    meta = _get_metadata_db()
+    repos = meta.get_all_repos()
+    lines = [_refresh_registered(repos, full) if repos
+             else "No code repos registered. Run index_repo to index code."]
+    if github and has_github_sources(meta):
+        lines.append(_repositories().sync_github(lines.append).footer())
+    return "\n".join(lines)
 
 
 def _repositories():
