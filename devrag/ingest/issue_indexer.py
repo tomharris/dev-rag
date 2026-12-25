@@ -107,6 +107,8 @@ class IssueIndexer:
         for issue in issues:
             # Skip pull requests (GitHub Issues API returns PRs too)
             if "pull_request" in issue:
+                # Otherwise a repo with few issues refetches the same PRs every sync.
+                latest_updated = max(latest_updated, issue.get("updated_at") or "")
                 stats.issues_skipped += 1
                 continue
 

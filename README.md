@@ -191,8 +191,13 @@ line shows the item and chunk counts and the time the sync cursor has reached.
 `devrag index refresh` also syncs PRs and issues for each GitHub repo already
 synced with `devrag index prs` or `devrag index issues`; run those once to add a
 repo. PRs and issues are tracked separately. Without a GitHub token they are
-skipped with a warning; a failed sync doesn't stop the others, but exits with
-status 1.
+skipped with a warning. A failed sync doesn't stop the others. Either case exits
+with status 1; pass `--no-github` if you don't want GitHub synced. Cron doesn't
+read your shell profile, so load the token in the entry:
+
+```
+0 23 * * * . $HOME/.profile; $HOME/.local/bin/devrag index refresh
+```
 
 `devrag hooks install` keeps code and docs current. Hook output goes to
 `~/.local/share/devrag/refresh-hook.log`. Existing shell hooks keep working;
