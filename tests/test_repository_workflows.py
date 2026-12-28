@@ -162,7 +162,7 @@ def test_refresh_continues_past_a_failed_github_sync_and_exits_1(checkout, githu
     assert store.count("pr_diffs") == 1
 
 
-def test_refresh_without_a_token_warns_and_still_indexes_code_and_docs(checkout, github, monkeypatch):
+def test_refresh_without_a_token_indexes_code_and_docs_then_exits_1(checkout, github, monkeypatch):
     repo, meta, store = checkout
     monkeypatch.delenv("GITHUB_TOKEN")
     meta.register_repo("app", str(repo))
@@ -170,7 +170,7 @@ def test_refresh_without_a_token_warns_and_still_indexes_code_and_docs(checkout,
 
     result = _refresh_cli()
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "skipping GitHub PRs: GITHUB_TOKEN environment variable not set." in result.stdout
     assert store.count("documents") == 1
     assert not github.calls

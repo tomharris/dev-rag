@@ -98,6 +98,26 @@ def test_issue_indexer_sync(tmp_dir, sparse_encoder, frozen_now):
     assert cursor is not None
 
 
+def test_sync_advances_cursor_past_skipped_pull_requests(tmp_dir, sparse_encoder, frozen_now):
+    from devrag.stores.qdrant_store import QdrantStore
+    from devrag.stores.metadata_db import MetadataDB
+    store = QdrantStore(path=str(tmp_dir / "qdrant"), embedding_dim=768)
+    meta = MetadataDB(str(tmp_dir / "meta.db"))
+    meta.set_issue_sync_cursor("acme/backend", "2026-03-01T00:00:00Z")
+    embedder = MagicMock()
+    embedder.embed = MagicMock(side_effect=lambda texts: [[0.1] * 768 for _ in texts])
+    mock_github = MagicMock()
+    mock_github.list_issues.return_value = [
+        _make_issue(number=99, updated_at="2026-03-05T12:00:00Z", pull_request={"url": "https://..."}),
+        _make_issue(number=10, updated_at="2026-03-02T12:00:00Z"),
+    ]
+    mock_github.get_issue_comments.return_value = []
+
+    IssueIndexer(store, meta, embedder, sparse_encoder, mock_github).sync("acme/backend")
+
+    assert meta.get_issue_sync_cursor("acme/backend") == "2026-03-05T12:00:00Z"
+
+
 def test_issue_indexer_incremental_sync(tmp_dir, sparse_encoder, frozen_now):
     from devrag.stores.qdrant_store import QdrantStore
     from devrag.stores.metadata_db import MetadataDB

@@ -326,7 +326,7 @@ def _refresh_repos(repos, meta, full, *, queued=False, store=None, reset=False, 
     if github:
         synced = service.sync_github(typer.echo)
         typer.echo(synced.footer())
-        failed = failed or synced.failed
+        failed = failed or synced.failed or synced.skipped
     if failed:
         raise typer.Exit(1)
 
